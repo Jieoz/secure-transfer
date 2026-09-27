@@ -44,6 +44,15 @@ class SecureTransferApp {
 
         this.clientsRefreshTimer = null;
 
+        // Server time calibration (seconds): serverTimestamp - clientNow
+        this.serverTimeDeltaSec = 0;
+        // Local ticker for updating client durations without extra network
+        this.clientsTickerTimer = null;
+
+        // Auto-scroll state: only scroll to bottom when appropriate
+        this._autoScroll = true;
+        this._justSent = false;
+
 
 
         this.init();
@@ -179,6 +188,7 @@ class SecureTransferApp {
         // 更新UI
 
         this.updateRoomInfo();
+        this.updateRoomBadge && this.updateRoomBadge();
 
         this.updateEncryptionStatus();
 
@@ -186,12 +196,18 @@ class SecureTransferApp {
 
         this.bindEvents();
 
+        try {
+            if (this.currentRoom) {
+                this.showNotification(`已进入房间 ${this.currentRoom}`, 'info');
+            }
+        } catch (_) {}
+
 
 
         // 加载初始历史记录
 
-        await this.loadHistory();
-
+        await this.loadHistory(true);
+        
 
 
         // 开始轮询消息
@@ -203,6 +219,14 @@ class SecureTransferApp {
         // 检查服务器配置（静默默认）
 
         this.checkServerConfig();
+
+        // Page/network lifecycle optimizations for cross-device use
+        if (this.setupLifecycleHandlers) {
+            this.setupLifecycleHandlers();
+        }
+
+        // Ensure room badge is visible after init
+        if (this.updateRoomBadge) this.updateRoomBadge();
 
         // 如房间存在但未携带密钥，提示导入密钥
 
@@ -237,6 +261,14 @@ class SecureTransferApp {
             }
 
             const config = await response.json();
+
+            // Calibrate server time delta if timestamp provided
+            if (config && typeof config.timestamp === 'number') {
+                try {
+                    const clientNowSec = Math.floor(Date.now() / 1000);
+                    this.serverTimeDeltaSec = (config.timestamp || 0) - clientNowSec;
+                } catch (_) { /* ignore */ }
+            }
 
 
 
@@ -280,6 +312,9 @@ class SecureTransferApp {
 
         }
 
+        // Keep the header badge in sync
+        if (this.updateRoomBadge) this.updateRoomBadge();
+
     }
 
 
@@ -312,13 +347,9 @@ class SecureTransferApp {
 
             if (inputValue.includes('room=')) {
 
-                const url = new URL(inputValue.startsWith('http') ? inputValue : window.location.origin + '/' + inputValue);
+                const url = new URL(inputValue, window.location.href);
 
                 // URL 跳转：如果输入的是包含 room 的链接，直接跳转过去
-
-                window.location.href = url.toString();
-
-                return;
 
                 roomId = url.searchParams.get('room');
 
@@ -334,7 +365,7 @@ class SecureTransferApp {
 
                         const keyB64 = decodeURIComponent(keyFromLink);
 
-                        await window.encryption.importRoomKey(keyB64, { roomId: this.currentRoom });
+                        await window.encryption.importRoomKey(keyB64, { roomId: roomId });
 
                     }
 
@@ -370,7 +401,7 @@ class SecureTransferApp {
 
                 !/^[a-f0-9]{16}$/.test(roomId)) {               // 最旧版本格式
 
-                this.showNotification('房间格式无效，支持6位数字或3-12位字母数字', 'error');
+                this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
 
                 return;
 
@@ -391,6 +422,11 @@ class SecureTransferApp {
             this.lastMessageId = 0;
 
             this.lastClearId = null;
+            
+            // 清空自己消息ID记录
+            if (this._ownMessageIds) {
+                this._ownMessageIds.clear();
+            }
 
             if (this.voiceCache) {
 
@@ -411,6 +447,7 @@ class SecureTransferApp {
             this.updateURL();
 
             this.updateRoomInfo();
+            this.updateRoomBadge && this.updateRoomBadge();
 
             this.updateEncryptionStatus();
 
@@ -424,7 +461,7 @@ class SecureTransferApp {
 
             // 重新开始轮询和加载历史
 
-            await this.loadHistory();
+            await this.loadHistory(true);
 
             this.startPolling();
 
@@ -438,7 +475,7 @@ class SecureTransferApp {
 
             console.error('加入房间失败:', error);
 
-            this.showNotification('加入房间失败: ' + error.message, 'error');
+            this.showNotification('加入房间失败：' + (error && error.message ? error.message : error), 'error');
 
         }
 
@@ -469,6 +506,11 @@ class SecureTransferApp {
             this.lastMessageId = 0;
 
             this.lastClearId = null;
+            
+            // 清空自己消息ID记录
+            if (this._ownMessageIds) {
+                this._ownMessageIds.clear();
+            }
 
             if (this.voiceCache) {
 
@@ -489,8 +531,9 @@ class SecureTransferApp {
             this.updateURL();
 
             this.updateRoomInfo();
-
+            
             this.updateEncryptionStatus();
+            this.updateRoomBadge && this.updateRoomBadge();
 
 
 
@@ -502,7 +545,7 @@ class SecureTransferApp {
 
             // 重新开始轮询和加载历史
 
-            await this.loadHistory();
+            await this.loadHistory(true);
 
             this.startPolling();
 
@@ -516,7 +559,7 @@ class SecureTransferApp {
 
             console.error('创建房间失败:', error);
 
-            this.showNotification('创建房间失败: ' + error.message, 'error');
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
         }
 
@@ -529,13 +572,11 @@ class SecureTransferApp {
     updateURL() {
 
         if (!this.currentRoom) {
-
-            return;
-
+            return 0;
         }
 
-        const newUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(this.currentRoom)}`;
-
+        const newUrl = new URL(window.location.href);
+        newUrl.searchParams.set('room', this.currentRoom);
         window.history.replaceState({}, '', newUrl);
 
     }
@@ -548,7 +589,7 @@ class SecureTransferApp {
 
         if (!this.currentRoom) {
 
-            this.showNotification('请先创建或加入房间', 'error');
+            this.showNotification('操作失败: 当前没有房间', 'error');
 
             return;
 
@@ -590,11 +631,11 @@ class SecureTransferApp {
 
             this.showNotification('房间链接已复制到剪贴板', 'success');
 
-        } catch (err) {
+        } catch (error) {
 
-            console.error('降级复制也失败:', err);
+            console.error('降级复制也失败:', error);
 
-            this.showNotification('复制失败，请手动复制链接', 'error');
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
         }
 
@@ -610,58 +651,42 @@ class SecureTransferApp {
 
     updateEncryptionStatus() {
 
+        const encryptionBtn = document.getElementById('encryptionBtn');
         const encryptionIcon = document.getElementById('encryptionIcon');
-
         const encryptionText = document.getElementById('encryptionText');
 
-
-
-        if (!encryptionIcon || !encryptionText) {
-
+        if (!encryptionBtn || !encryptionIcon || !encryptionText) {
             return;
-
         }
-
-
-
-        const iconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
-
-        const parent = encryptionIcon.parentElement;
 
         const encryption = window.encryption;
+        const lockedIconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
+        const unlockedIconMarkup = '<path d="M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10A2,2 0 0,1 6,8H15V6A3,3 0 0,0 12,3A3,3 0 0,0 9,6H7A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,17A2,2 0 0,0 14,15A2,2 0 0,0 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17Z"/>';
 
-
+        // 移除所有状态类
+        encryptionBtn.classList.remove('enabled', 'disabled');
 
         if (!encryption || !encryption.isSupported) {
-
-            encryptionIcon.innerHTML = iconMarkup;
-
-            encryptionText.textContent = '端到端加密不可用';
-
-            if (parent) parent.style.color = '#F44336';
-
+            encryptionIcon.innerHTML = unlockedIconMarkup;
+            encryptionText.textContent = '不可用';
+            encryptionBtn.classList.add('disabled');
+            encryptionBtn.disabled = true;
+            encryptionBtn.title = '当前环境不支持加密';
             return;
-
         }
 
-
-
         if (encryption.roomKey) {
-
-            encryptionIcon.innerHTML = iconMarkup;
-
-            encryptionText.textContent = '端到端加密已启用';
-
-            if (parent) parent.style.color = '#4CAF50';
-
+            encryptionIcon.innerHTML = lockedIconMarkup;
+            encryptionText.textContent = '已加密';
+            encryptionBtn.classList.add('enabled');
+            encryptionBtn.disabled = false;
+            encryptionBtn.title = '房间加密已启用，点击切换';
         } else {
-
-            encryptionIcon.innerHTML = iconMarkup;
-
-            encryptionText.textContent = '未加密模式（降级）';
-
-            if (parent) parent.style.color = '#FF9800';
-
+            encryptionIcon.innerHTML = unlockedIconMarkup;
+            encryptionText.textContent = '未加密';
+            encryptionBtn.classList.add('disabled');
+            encryptionBtn.disabled = false;
+            encryptionBtn.title = '未加密模式，点击启用加密';
         }
 
     }
@@ -688,9 +713,9 @@ class SecureTransferApp {
 
         const themeToggle = document.getElementById('themeToggle');
 
-        const lightIcon = themeToggle.querySelector('.theme-light');
+        const lightIcon = themeToggle ? themeToggle.querySelector('.theme-light') : null;
 
-        const darkIcon = themeToggle.querySelector('.theme-dark');
+        const darkIcon = themeToggle ? themeToggle.querySelector('.theme-dark') : null;
 
 
 
@@ -712,17 +737,17 @@ class SecureTransferApp {
 
             html.setAttribute('data-theme', 'dark');
 
-            lightIcon.style.display = 'none';
+            if (lightIcon) lightIcon.style.display = 'none';
 
-            darkIcon.style.display = 'block';
+            if (darkIcon) darkIcon.style.display = 'block';
 
         } else {
 
             html.setAttribute('data-theme', 'light');
 
-            lightIcon.style.display = 'block';
+            if (lightIcon) lightIcon.style.display = 'block';
 
-            darkIcon.style.display = 'none';
+            if (darkIcon) darkIcon.style.display = 'none';
 
         }
 
@@ -768,109 +793,160 @@ class SecureTransferApp {
 
         // 发送消息
 
-        document.getElementById('sendBtn').addEventListener('click', () => this.sendMessage());
+        const _sendBtn = document.getElementById('sendBtn');
+        if (_sendBtn) {
+            _sendBtn.addEventListener('click', () => this.sendMessage());
+        }
 
-        document.getElementById('messageInput').addEventListener('keypress', (e) => {
-
-            if (e.key === 'Enter' && !e.shiftKey) {
-
-                e.preventDefault();
-
-                this.sendMessage();
-
-            }
-
-        });
+        const _msgInput = document.getElementById('messageInput');
+        if (_msgInput) {
+            _msgInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    this.sendMessage();
+                }
+            });
+        }
 
 
 
-        // 粘贴按钮
+        // 粘贴按钮 - 由 enhanced-ui.js 处理，避免重复绑定
 
-        document.getElementById('pasteBtn').addEventListener('click', () => this.pasteFromClipboard());
+        // 加密按钮
+        const _encryptionBtn = document.getElementById('encryptionBtn');
+        if (_encryptionBtn) {
+            _encryptionBtn.addEventListener('click', () => this.toggleE2EE());
+        }
 
 
 
         // 文件上传
 
-        document.getElementById('uploadArea').addEventListener('click', () => {
-
-            if (!this.isUploading) {
-
-                document.getElementById('fileInput').click();
-
-            }
-
-        });
-
-
-
-        document.getElementById('uploadArea').addEventListener('dragover', (e) => {
-
-            e.preventDefault();
-
-            e.stopPropagation();
-
-            e.currentTarget.classList.add('dragover');
-
-        });
+        const _uploadArea = document.getElementById('uploadArea');
+        const _fileInput = document.getElementById('fileInput');
+        if (_uploadArea) {
+            _uploadArea.addEventListener('click', () => {
+                if (!this.isUploading && _fileInput) {
+                    _fileInput.click();
+                }
+            });
+        }
 
 
 
-        document.getElementById('uploadArea').addEventListener('dragleave', (e) => {
-
-            e.preventDefault();
-
-            e.stopPropagation();
-
-            e.currentTarget.classList.remove('dragover');
-
-        });
+        if (_uploadArea) {
+            _uploadArea.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.add('dragover');
+            });
+        }
 
 
 
-        document.getElementById('uploadArea').addEventListener('drop', (e) => {
-
-            e.preventDefault();
-
-            e.stopPropagation();
-
-            e.currentTarget.classList.remove('dragover');
-
-
-
-            if (!this.isUploading && e.dataTransfer.files.length > 0) {
-
-                this.handleFileSelect({ target: { files: e.dataTransfer.files } });
-
-            }
-
-        });
+        if (_uploadArea) {
+            _uploadArea.addEventListener('dragleave', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.remove('dragover');
+            });
+        }
 
 
 
-        document.getElementById('fileInput').addEventListener('change', (e) => this.handleFileSelect(e));
+        if (_uploadArea) {
+            _uploadArea.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.remove('dragover');
+                if (!this.isUploading && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    this.handleFileSelect({ target: { files: e.dataTransfer.files } });
+                }
+            });
+        }
 
-        document.getElementById('cancelUploadBtn').addEventListener('click', () => this.cancelUpload());
+
+
+        if (_fileInput) {
+            _fileInput.addEventListener('change', (e) => this.handleFileSelect(e));
+        }
+
+        const _cancelUpload = document.getElementById('cancelUploadBtn');
+        if (_cancelUpload) {
+            _cancelUpload.addEventListener('click', () => this.cancelUpload());
+        }
+
+        // History scroll behavior and dblclick-to-copy
+        const _historyList = document.getElementById('historyList');
+        if (_historyList) {
+            const updateAutoScroll = () => {
+                const nearBottom = (_historyList.scrollTop + _historyList.clientHeight) >= (_historyList.scrollHeight - 40);
+                this._autoScroll = nearBottom;
+                if (nearBottom && typeof this.hideNewMsgToast === 'function') this.hideNewMsgToast();
+            };
+            updateAutoScroll();
+            _historyList.addEventListener('scroll', updateAutoScroll);
+
+            _historyList.addEventListener('dblclick', async (e) => {
+                try {
+                    const itemEl = e.target.closest('.history-item');
+                    if (!itemEl) return;
+                    const textEl = itemEl.querySelector('.message-content');
+                    if (!textEl) return;
+                    const text = (textEl.innerText || '').trim();
+                    if (!text) return;
+                    const ok = await this.copyToClipboard(text);
+                    this.showNotification(ok ? '已复制' : '复制失败', ok ? 'success' : 'error');
+                } catch (_) {}
+            });
+        }
+
+        // Prepare new-message toast container
+        if (typeof this.ensureNewMsgToast === 'function') this.ensureNewMsgToast();
 
 
 
         // 房间操作
 
-        document.getElementById('joinRoomBtn').addEventListener('click', () => this.joinOrCreateRoom());
-
-        document.getElementById('copyRoomBtn').addEventListener('click', () => this.copyRoomLink());
-
-        document.getElementById('newRoomBtn').addEventListener('click', () => this.createNewRoom());
+        const _joinBtn = document.getElementById('joinRoomBtn');
+        const _copyBtn = document.getElementById('copyRoomBtn');
+        const _newBtn = document.getElementById('newRoomBtn');
+        if (_joinBtn) _joinBtn.addEventListener('click', () => this.joinOrCreateRoom());
+        const _joinMenuBtn = document.getElementById('joinRoomMenuBtn');
+        if (_joinMenuBtn) _joinMenuBtn.addEventListener('click', () => {
+            const mm = document.getElementById('moreMenu'); if (mm) mm.style.display = 'none';
+            this.joinOrCreateRoom();
+        });
+        if (_copyBtn) _copyBtn.addEventListener('click', () => this.copyRoomLink());
+        const _copyMenuBtn = document.getElementById('copyRoomMenuBtn');
+        if (_copyMenuBtn) _copyMenuBtn.addEventListener('click', () => {
+            const mm = document.getElementById('moreMenu'); if (mm) mm.style.display = 'none';
+            this.copyRoomLink();
+        });
+        if (_newBtn) _newBtn.addEventListener('click', () => this.createNewRoom());
 
 
 
         // 其他操作
 
-        document.getElementById('themeToggle').addEventListener('click', () => this.toggleTheme());
+        const _themeToggle = document.getElementById('themeToggle');
+        const _systemThemeBtn = document.getElementById('systemThemeBtn');
+        const _clearRoomBtn = document.getElementById('clearRoomBtn');
+        const _refreshBtn = document.getElementById('refreshBtn');
+        if (_themeToggle) _themeToggle.addEventListener('click', () => this.toggleTheme());
+        if (_systemThemeBtn) _systemThemeBtn.addEventListener('click', () => this.toggleFollowSystem());
+        if (_clearRoomBtn) _clearRoomBtn.addEventListener('click', () => this.clearRoom());
+        if (_refreshBtn) _refreshBtn.addEventListener('click', () => this.loadHistory(true));
+        // 初始化“跟随系统外观”按钮文本
+        try {
+            const savedTheme = localStorage.getItem('theme') || 'auto';
+            if (_systemThemeBtn) {
+                _systemThemeBtn.textContent = (savedTheme === 'auto') ? '跟随系统外观：已启用' : '跟随系统外观：未启用';
+            }
+        } catch (_) {}
 
-        document.getElementById('clearRoomBtn').addEventListener('click', () => this.clearRoom());
-
-        document.getElementById('refreshBtn').addEventListener('click', () => this.loadHistory(true));
+        // Build a compact "More" menu to hold secondary actions
+        this.setupMoreMenu && this.setupMoreMenu();
 
 
 
@@ -906,31 +982,30 @@ class SecureTransferApp {
 
         // 模态框
 
-        document.getElementById('modalClose').addEventListener('click', () => this.closeModal());
-
-        document.getElementById('modal').addEventListener('click', (e) => {
-
-            if (e.target.id === 'modal') {
-
-                this.closeModal();
-
-            }
-
-        });
+        const _modalClose = document.getElementById('modalClose');
+        if (_modalClose) _modalClose.addEventListener('click', () => this.closeModal());
+        const _modal = document.getElementById('modal');
+        if (_modal) {
+            _modal.addEventListener('click', (e) => {
+                if (e.target && e.target.id === 'modal') {
+                    this.closeModal();
+                }
+            });
+        }
 
 
 
         // 房间输入框回车
 
-        document.getElementById('roomIdInput').addEventListener('keypress', (e) => {
-
-            if (e.key === 'Enter') {
-
-                this.joinOrCreateRoom();
-
-            }
-
-        });
+        const _roomInput = document.getElementById('roomIdInput');
+        if (_roomInput) {
+            _roomInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    this.joinOrCreateRoom();
+                }
+            });
+        }
 
 
 
@@ -940,7 +1015,7 @@ class SecureTransferApp {
 
         // 系统主题变化监听
 
-        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
 
             const currentTheme = localStorage.getItem('theme') || 'auto';
 
@@ -950,7 +1025,19 @@ class SecureTransferApp {
 
             }
 
-        });
+        }); } catch (_) {}
+        // Safari/iOS fallback: addListener
+        try {
+            const _mql = window.matchMedia('(prefers-color-scheme: dark)');
+            if (_mql && typeof _mql.addListener === 'function') {
+                _mql.addListener(() => {
+                    const currentTheme = localStorage.getItem('theme') || 'auto';
+                    if (currentTheme === 'auto') {
+                        this.applyTheme('auto');
+                    }
+                });
+            }
+        } catch (_) {}
 
     }
 
@@ -997,162 +1084,75 @@ class SecureTransferApp {
     // 发送消息
 
     async sendMessage() {
-
-        const messageInput = document.getElementById('messageInput');
-
-        const message = messageInput.value.trim();
-
-
-
-        if (!message) {
-
-            return;
-
-        }
-
-
-
+        const messageInput = document.getElementById("messageInput");
+        if (!messageInput) return;
+        const message = (messageInput.value || "").trim();
+        if (!message) return;
         if (!this.currentRoom) {
-
-            this.showNotification('请先创建或加入房间', 'error');
-
+            this.showNotification("请先加入或创建房间", "error");
             return;
-
         }
-
-
-
         try {
-
-            // 加密消息
-
             const encryptedMessage = await window.encryption.encryptMessage(message);
-
-
-
-            const response = await fetch(this.getApiUrl('send-message.php'), {
-
-                method: 'POST',
-
-                headers: {
-
-                    'Content-Type': 'application/json',
-
-                },
-
-                body: JSON.stringify({
-
-                    room: this.currentRoom,
-
-                    message: encryptedMessage
-
-                })
-
+            const response = await fetch(this.getApiUrl("send-message.php"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ room: this.currentRoom, message: encryptedMessage })
             });
-
-
-
             const result = await response.json();
-
-
-
             if (result.success) {
-
-                messageInput.value = '';
-
+                messageInput.value = "";
                 messageInput.focus();
-
-                // 立即刷新历史记录
-
-                this.loadHistory();
-
+                this._justSent = true;
+                
+                // 记录自己发送的消息ID
+                const messageId = result.data && result.data.id ? result.data.id : ("local-" + Date.now());
+                if (!this._ownMessageIds) {
+                    this._ownMessageIds = new Set();
+                }
+                this._ownMessageIds.add(messageId);
+                console.log('Added message ID to _ownMessageIds:', messageId);
+                console.log('Current _ownMessageIds:', Array.from(this._ownMessageIds));
+                
+                try { this.addLocalMessage(messageId, message, Math.floor(Date.now()/1000)); } catch (_) {}
+                this.loadHistory(true);
             } else {
-
-                this.showNotification('发送失败: ' + result.error, 'error');
-
+                const msg = (result && (result.error || result.message)) ? (result.error || result.message) : "发送失败";
+                this.showNotification(msg, "error");
             }
-
         } catch (error) {
-
-            console.error('发送消息失败:', error);
-
-            this.showNotification('发送失败: ' + error.message, 'error');
-
+            console.error("发送消息失败:", error);
+            this.showNotification("发送失败: " + (error && error.message ? error.message : String(error)), "error");
         }
-
     }
-
-
 
     // 文件选择处理
-
     async handleFileSelect(event) {
-
         const files = event.target.files;
-
-
-
-        if (!files || files.length === 0) {
-
-            return;
-
-        }
-
-
-
+        if (!files || files.length === 0) return;
         if (!this.currentRoom) {
-
-            this.showNotification('请先创建或加入房间', 'error');
-
+            this.showNotification('请先加入一个房间', 'error');
             return;
-
         }
-
-
-
         if (this.isUploading) {
-
             this.showNotification('请等待当前上传完成', 'warning');
-
             return;
-
         }
-
-
-
         const file = files[0];
-
         const maxSize = 500 * 1024 * 1024; // 500MB
-
-
-
         if (file.size > maxSize) {
-
-            this.showNotification('文件大小不能超过 500MB', 'error');
-
+            this.showNotification('文件超过 500MB 限制', 'error');
             return;
-
         }
-
-
-
         try {
-
             await this.uploadFile(file);
-
         } catch (error) {
-
-            console.error('文件上传失败:', error);
-
-            this.showNotification('上传失败: ' + error.message, 'error');
-
+            console.error('File upload failed:', error);
+            this.showNotification('上传失败：' + (error && error.message ? error.message : String(error)), 'error');
+        } finally {
+            try { if (event && event.target && event.target.type === 'file') { event.target.value = ''; } } catch (_) {}
         }
-
     }
-
-
-
-    // 上传文件
 
     async uploadFile(file, options = {}) {
 
@@ -1281,10 +1281,28 @@ class SecureTransferApp {
 
 
                     try {
+                        const __status = xhr.status || 0;
+                        if (!(__status >= 200 && __status < 300)) {
+                            const __text = xhr.responseText || '';
+                            const __snippet = __text ? (' 响应: ' + __text.slice(0, 200)) : '';
+                            return reject(new Error(`上传失败：HTTP ${__status}.${__snippet}`));
+                        }
 
                         const result = JSON.parse(xhr.responseText);
 
                         if (result.success) {
+
+                            // 记录自己上传的文件ID
+                            if (result.data && result.data.id) {
+                                if (!this._ownMessageIds) {
+                                    this._ownMessageIds = new Set();
+                                }
+                                this._ownMessageIds.add(result.data.id);
+                                console.log('Added file ID to _ownMessageIds:', result.data.id, 'isVoice:', isVoice);
+                                console.log('Current _ownMessageIds:', Array.from(this._ownMessageIds));
+                            } else {
+                                console.warn('No file ID returned from server:', result);
+                            }
 
                             if (isVoice) {
 
@@ -1296,7 +1314,7 @@ class SecureTransferApp {
 
                             }
 
-                            this.loadHistory();
+                            this.loadHistory(true);
 
                             resolve(result);
 
@@ -1441,19 +1459,31 @@ class SecureTransferApp {
     // 开始轮询
 
     startPolling() {
-
-        this.stopPolling(); // 确保没有重复的定时器
-
-
-
-        this.pollInterval = setInterval(() => {
-
-            this.loadHistory();
-
-        }, 2000); // 每2秒检查一次
-
+        this.stopPolling();
+        if (typeof this._pollDelay !== 'number') this._pollDelay = 2000;
+        if (typeof this._noUpdateStreak !== 'number') this._noUpdateStreak = 0;
+        const tick = async () => {
+            if (!this.currentRoom) return;
+            if (this._historyLoading) {
+                this.pollInterval = setTimeout(tick, this._pollDelay);
+                return;
+            }
+            const prev = (typeof this.lastMessageId === 'number') ? this.lastMessageId : 0;
+            let appended = 0;
+        const wasNearBottom = (typeof this.isNearBottom === 'function') ? this.isNearBottom(historyList) : true;
+            try { appended = await this.loadHistory(); } catch (_) {}
+            const updated = (typeof this.lastMessageId === 'number' && this.lastMessageId > prev) || (appended > 0);
+            if (updated) { this._noUpdateStreak = 0; this._pollDelay = 2000; }
+            else {
+                this._noUpdateStreak++;
+                if (this._noUpdateStreak >= 10) this._pollDelay = 12000;
+                else if (this._noUpdateStreak >= 5) this._pollDelay = 8000;
+                else if (this._noUpdateStreak >= 2) this._pollDelay = 4000;
+            }
+            this.pollInterval = setTimeout(tick, this._pollDelay);
+        };
+        this.pollInterval = setTimeout(tick, this._pollDelay);
     }
-
 
 
     // 停止轮询
@@ -1477,30 +1507,23 @@ class SecureTransferApp {
     async loadHistory(force = false) {
 
         if (!this.currentRoom) {
-
-            return;
-
+            return 0;
         }
 
 
 
-        const baseline = typeof this.clientJoinBaseline === 'number' ? this.clientJoinBaseline : 0;
         const knownLast = typeof this.lastMessageId === 'number' ? this.lastMessageId : 0;
-        const effectiveAfter = Math.max(knownLast, baseline);
-
-        if (knownLast < effectiveAfter || typeof this.lastMessageId !== 'number') {
-
-            this.lastMessageId = effectiveAfter;
-
-        }
-
+        const effectiveAfter = knownLast;
+        if (this._historyLoading) return 0;
+        this._historyLoading = true;
         try {
 
             const params = new URLSearchParams({
 
                 room: this.currentRoom,
 
-                after: String(effectiveAfter),
+                // 轻微回退一条，避免基线/轮询竞态导致新消息被跳过
+                after: String(Math.max(0, effectiveAfter - 1)),
 
                 clear_check: '1'
 
@@ -1530,11 +1553,7 @@ class SecureTransferApp {
 
             if (result.success) {
 
-                if (result.data && typeof result.data.baseline_id === 'number') {
-
-                    this.updateClientBaseline(result.data.baseline_id, { persist: false, clientId: this.clientId });
-
-                }
+                // ignore server baseline here to avoid skipping messages across devices
 
                 if (result.data && Object.prototype.hasOwnProperty.call(result.data, 'encryption')) {
 
@@ -1550,13 +1569,33 @@ class SecureTransferApp {
 
                 const history = (result.data && result.data.history) || [];
 
+                // Detect remote clears via clear_id and reset UI as needed
+                try {
+                    const roomInfo = result.data && result.data.room_info ? result.data.room_info : null;
+                    const serverClearId = roomInfo && roomInfo.clear_id ? String(roomInfo.clear_id) : null;
+                    if (serverClearId) {
+                        if (this.lastClearId === null) {
+                            // First observation — record without clearing
+                            this.lastClearId = serverClearId;
+                        } else if (this.lastClearId !== serverClearId) {
+                            // Clear happened on server — wipe local view and reset counters
+                            this.lastClearId = serverClearId;
+                            this.lastMessageId = 0;
+                            this.clearHistoryDisplay();
+                            if (this.voiceCache && typeof this.voiceCache.clear === 'function') {
+                                this.voiceCache.clear();
+                            }
+                        }
+                    }
+                } catch (_) { /* noop */ }
+
 
 
                 // 检查是否有新消息或强制刷新
 
                 if (history.length > 0 || force) {
 
-                    this.displayHistory(history);
+                    const appendedCount = await this.displayHistory(history);
 
 
 
@@ -1575,21 +1614,20 @@ class SecureTransferApp {
                 // 更新统计信息
 
                 this.updateStats(result.data);
-
-
-
+                this._historyLoading = false;
+                return (typeof appendedCount === 'number') ? appendedCount : history.length;
             } else {
-
                 console.error('加载历史记录失败:', result.error);
-
+                this._historyLoading = false;
+                return 0;
             }
 
         } catch (error) {
 
             console.error('Load history error:', error);
-
+            this._historyLoading = false;
+            return 0;
         }
-
     }
 
 
@@ -1599,6 +1637,8 @@ class SecureTransferApp {
     async displayHistory(history) {
 
         const historyList = document.getElementById('historyList');
+        let appended = 0;
+        const wasNearBottom = (typeof this.isNearBottom === 'function') ? this.isNearBottom(historyList) : true;
 
 
 
@@ -1626,7 +1666,29 @@ class SecureTransferApp {
 
             const historyItem = document.createElement('div');
 
-            historyItem.className = 'history-item';
+            // 判断是否为自己发送的消息
+            const isOwn = this._ownMessageIds && this._ownMessageIds.has(item.id);
+            const ownerClass = isOwn ? 'own' : 'other';
+            
+            // 调试信息：语音消息位置问题
+            if (item.type === 'voice') {
+                console.log('Voice message positioning debug:', {
+                    messageId: item.id,
+                    isOwn: isOwn,
+                    ownerClass: ownerClass,
+                    _ownMessageIds: this._ownMessageIds ? Array.from(this._ownMessageIds) : null,
+                    hasMessageId: this._ownMessageIds ? this._ownMessageIds.has(item.id) : false
+                });
+            }
+            
+            // 标注类型以匹配样式（.history-item.message / .history-item.file / .history-item.voice）
+            let typeClass = 'file'; // 默认为file
+            if (item.type === 'message') {
+                typeClass = 'message';
+            } else if (item.type === 'voice') {
+                typeClass = 'voice';
+            }
+            historyItem.className = 'history-item ' + typeClass + ' ' + ownerClass;
 
             historyItem.setAttribute('data-id', item.id);
 
@@ -1645,20 +1707,20 @@ class SecureTransferApp {
 
 
             historyList.appendChild(historyItem);
+            appended++;
 
         }
 
 
 
         // 滚动到底部
-
-        this.scrollToBottom();
+        // Only scroll when user near bottom or after local send
+        // Only scroll or show toast based on position/state
+        if (appended > 0) { if (wasNearBottom || this._justSent) { this.scrollToBottom(); if (this.hideNewMsgToast) this.hideNewMsgToast(); } else { if (this.showNewMsgToast) this.showNewMsgToast(appended); } }
+        this._justSent = false;
+        return appended;
 
     }
-
-
-
-    // 渲染消息
 
     async renderMessage(container, item) {
 
@@ -1672,25 +1734,31 @@ class SecureTransferApp {
 
             container.innerHTML = `
 
-                <div class="history-header">
+                <div class="message-bubble">
 
-                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                    <div class="bubble-content message-content">
 
-                        <path d="M20,2H4A2,2 0 0,0 2,4V22L6,18H20A2,2 0 0,0 22,16V4A2,2 0 0,0 20,2Z"/>
+                        ${this.linkifyText(decryptedContent)}
 
-                    </svg>
-
-                    <span class="history-type">消息</span>
-
-                    <span class="history-time">${this.formatTime(item.timestamp)}</span>
-
-                    ${isEncrypted ? '<span class="encrypted-badge">🔒</span>' : '<span class="plain-badge">📝</span>'}
+                    </div>
 
                 </div>
 
-                <div class="history-content message-content">
+                <div class="message-meta">
 
-                    ${this.escapeHtml(decryptedContent).replace(/\r?\n/g, '<br>')}
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                    <span class="message-encryption ${isEncrypted ? 'encrypted' : ''}">
+
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="${isEncrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+
+                        </svg>
+
+                        ${isEncrypted ? '已加密' : '未加密'}
+
+                    </span>
 
                 </div>
 
@@ -1702,25 +1770,31 @@ class SecureTransferApp {
 
             container.innerHTML = `
 
-                <div class="history-header">
+                <div class="message-bubble">
 
-                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                    <div class="bubble-content message-content">
 
-                        <path d="M20,2H4A2,2 0 0,0 2,4V22L6,18H20A2,2 0 0,0 22,16V4A2,2 0 0,0 20,2Z"/>
+                        <em>消息解密失败</em>
 
-                    </svg>
-
-                    <span class="history-type">消息</span>
-
-                    <span class="history-time">${this.formatTime(item.timestamp)}</span>
-
-                    <span class="error-badge">❌</span>
+                    </div>
 
                 </div>
 
-                <div class="history-content message-content">
+                <div class="message-meta">
 
-                    <em>消息解密失败</em>
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                    <span class="message-encryption">
+
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="M12,2C13.1,2 14,2.9 14,4C14,5.1 13.1,6 12,6C10.9,6 10,5.1 10,4C10,2.9 10.9,2 12,2M21,9V7L15,1H5C3.89,1 3,1.89 3,3V21A2,2 0 0,0 5,23H19A2,2 0 0,0 21,21V9M19,9H14V4H5V21H19V9Z"/>
+
+                        </svg>
+
+                        错误
+
+                    </span>
 
                 </div>
 
@@ -1738,52 +1812,81 @@ class SecureTransferApp {
 
         const fileInfo = JSON.parse(item.content);
 
+        
+
+        // 注意：不要在这里重新设置className，因为它已经在displayHistory中设置了
+        // 包含了正确的own/other类名
+
 
 
         if (fileInfo && fileInfo.voice) {
 
-            const durationLabel = this.formatVoiceDuration(fileInfo.duration || 0);
+            // 改进的时长处理，包含容错逻辑
+            let duration = 0;
+            if (fileInfo.duration !== undefined && fileInfo.duration !== null) {
+                duration = Number(fileInfo.duration);
+                if (isNaN(duration) || duration < 0) {
+                    duration = 0;
+                }
+            }
+            const durationLabel = this.formatVoiceDuration(duration);
 
             container.innerHTML = `
 
-                <div class="history-header">
+                <div class="message-bubble">
 
-                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                    <div class="bubble-content voice-content">
 
-                        <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+                        <div class="file-bubble-content">
 
-                    </svg>
+                            <svg class="file-bubble-icon" viewBox="0 0 24 24" fill="currentColor">
 
-                    <span class="history-type">消息</span>
+                                <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
 
-                    <span class="history-time">${this.formatTime(item.timestamp)}</span>
+                            </svg>
 
-                    ${fileInfo.encrypted ? '<span class=\"encrypted-badge\">??</span>' : ''}
+                            <div class="file-bubble-info">
+
+                                <div class="file-bubble-name">${this.escapeHtml(this.getVoiceDisplayName(fileInfo))}</div>
+
+                                <div class="file-bubble-size">${durationLabel || '00:00'}</div>
+
+                            </div>
+
+                        </div>
+
+                        <div class="bubble-actions">
+
+                            <button type="button" class="voice-play-btn btn-secondary" data-filename="${this.escapeHtml(fileInfo.filename || '')}" data-name="${this.escapeHtml(fileInfo.name || 'voice.webm')}" data-encrypted="${fileInfo.encrypted ? 'true' : 'false'}" data-mime="${this.escapeHtml(fileInfo.mime || fileInfo.type || 'audio/webm')}"
+                                <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
+                                </svg>
+                                播放
+                            </button>
+
+                            <audio class="voice-audio" style="display:none" controls></audio>
+
+                        </div>
+
+                    </div>
 
                 </div>
 
-                <div class="history-content voice-content">
+                <div class="message-meta">
 
-                    <div class="voice-meta">
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
 
-                        <span class="voice-duration">${durationLabel}</span>
+                    <span class="message-encryption ${fileInfo.encrypted ? 'encrypted' : ''}">
 
-                        <span class="voice-name">${this.escapeHtml(fileInfo.name || '语音消息')}</span>
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
 
-                    </div>
+                            <path d="${fileInfo.encrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
 
-                    <div class="voice-controls">
+                        </svg>
 
-                        <button type="button" class="voice-play-btn btn-secondary" data-filename="${this.escapeHtml(fileInfo.filename)}" data-name="${this.escapeHtml(fileInfo.name || 'voice.webm')}" data-encrypted="${fileInfo.encrypted ? 'true' : 'false'}" data-mime="${this.escapeHtml(fileInfo.mime || fileInfo.type || 'audio/webm')}">
-                            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
-                            </svg>
-                            播放
-                        </button>
+                        ${fileInfo.encrypted ? '已加密' : '未加密'}
 
-                        <audio class="voice-audio" style="display:none" controls></audio>
-
-                    </div>
+                    </span>
 
                 </div>
 
@@ -1809,49 +1912,63 @@ class SecureTransferApp {
 
         container.innerHTML = `
 
-            <div class="history-header">
+            <div class="message-bubble">
 
-                <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <div class="bubble-content file-content">
 
-                    <path d="M13,9V3.5L18.5,9M6,2C4.89,2 4,2.89 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6Z"/>
+                    <div class="file-bubble-content">
 
-                </svg>
+                        <svg class="file-bubble-icon" viewBox="0 0 24 24" fill="currentColor">
 
-                <span class="history-type">文件</span>
+                            <path d="M13,9V3.5L18.5,9M6,2C4.89,2 4,2.89 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6Z"/>
 
-                <span class="history-time">${this.formatTime(item.timestamp)}</span>
+                        </svg>
 
-                ${fileInfo.encrypted ? '<span class=\"encrypted-badge\">??</span>' : ''}
+                        <div class="file-bubble-info">
 
-            </div>
+                            <div class="file-bubble-name">${this.escapeHtml(fileInfo.name)}</div>
 
-            <div class="history-content file-content">
+                            <div class="file-bubble-size">${this.formatFileSize(fileInfo.size)}</div>
 
-                <div class="file-info">
+                        </div>
 
-                    <div class="file-name">${this.escapeHtml(fileInfo.name)}</div>
+                    </div>
 
-                    <div class="file-details">
+                    <div class="bubble-actions">
 
-                        <span class="file-size">${this.formatFileSize(fileInfo.size)}</span>
+                        <button class="download-btn">
 
-                        <span class="file-type">${this.escapeHtml(fileInfo.type || '未知类型')}</span>
+                            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                                <path d="M5,20H19V18H5M19,9H15V3H9V9H5L12,16L19,9Z"/>
+
+                            </svg>
+
+                            下载
+
+                        </button>
 
                     </div>
 
                 </div>
 
-                <button class="download-btn">
+            </div>
+
+            <div class="message-meta">
+
+                <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                <span class="message-encryption ${fileInfo.encrypted ? 'encrypted' : ''}">
 
                     <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
 
-                        <path d="M5,20H19V18H5M19,9H15V3H9V9H5L12,16L19,9Z"/>
+                        <path d="${fileInfo.encrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
 
                     </svg>
 
-                    下载
+                    ${fileInfo.encrypted ? '已加密' : '未加密'}
 
-                </button>
+                </span>
 
             </div>
 
@@ -1891,7 +2008,7 @@ class SecureTransferApp {
 
                 // 加密文件需要解密
 
-                const response = await fetch(url);
+                const response = await fetch(url, { cache: 'no-store' });
 
                 if (!response.ok) {
 
@@ -1913,11 +2030,9 @@ class SecureTransferApp {
 
 
 
-                const a = document.createElement('a');
-
-                a.href = downloadUrl;
-
-                a.download = originalName || 'download';
+            const a = document.createElement('a');
+            a.href = downloadUrl;
+            a.download = originalName || 'download';
 
                 document.body.appendChild(a);
 
@@ -1933,11 +2048,9 @@ class SecureTransferApp {
 
                 // 非加密文件直接下载
 
-                const a = document.createElement('a');
-
-                a.href = url;
-
-                a.download = originalName;
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = originalName;
 
                 document.body.appendChild(a);
 
@@ -1955,7 +2068,7 @@ class SecureTransferApp {
 
             console.error('下载失败:', error);
 
-            this.showNotification('下载失败: ' + error.message, 'error');
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
         }
 
@@ -1969,7 +2082,7 @@ class SecureTransferApp {
 
         if (!this.currentRoom) {
 
-            this.showNotification('请先创建或加入房间', 'error');
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
             return;
 
@@ -1999,7 +2112,9 @@ class SecureTransferApp {
 
                 body: JSON.stringify({
 
-                    room: this.currentRoom
+                    room: this.currentRoom,
+
+                    client_id: this.clientId || ''
 
                 })
 
@@ -2029,7 +2144,7 @@ class SecureTransferApp {
 
             } else {
 
-                this.showNotification('清空失败: ' + result.error, 'error');
+                this.showNotification('操作失败: ' + (result.error || '清空失败'), 'error');
 
             }
 
@@ -2037,7 +2152,7 @@ class SecureTransferApp {
 
             console.error('清空房间失败:', error);
 
-            this.showNotification('清空失败: ' + error.message, 'error');
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
         }
 
@@ -2089,8 +2204,16 @@ class SecureTransferApp {
 
         const historyList = document.getElementById('historyList');
 
+        if (!historyList) return;
         historyList.scrollTop = historyList.scrollHeight;
 
+    }
+
+
+    // Helper: is the history list near bottom (within 40px)
+    isNearBottom(el) {
+        if (!el) return true;
+        return (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);
     }
 
 
@@ -2167,6 +2290,19 @@ class SecureTransferApp {
 
         return div.innerHTML;
 
+    }
+
+    // 将纯文本中的 URL 转成可点击链接（先转义再链接化）
+    linkifyText(text) {
+        const escaped = this.escapeHtml(text || '');
+        const withBreaks = escaped.replace(/\r?\n/g, '<br>');
+        const urlRe = /((https?:\/\/|www\.)[^\s<]+)/gi;
+        return withBreaks.replace(urlRe, (m) => {
+            let href = m;
+            if (/^www\./i.test(href)) href = 'http://' + href;
+            const safeHref = href.replace(/"/g, '&quot;');
+            return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${m}</a>`;
+        });
     }
 
 
@@ -2358,31 +2494,33 @@ SecureTransferApp.prototype.detectApiPathV2 = async function() {
             let resp = await fetch(testPath + 'status-check.php', { method: 'GET', cache: 'no-store' });
 
             if (resp.ok) {
-
-                console.log('找到有效的API路径:', testPath);
-
-                return testPath;
-
+                let valid = false;
+                try {
+                    const body = await resp.json();
+                    valid = !!(body && body.success === true);
+                } catch (_) {
+                    valid = false;
+                }
+                if (valid) {
+                    console.log('找到有效的API路径:', testPath);
+                    return testPath;
+                }
             }
 
             resp = await fetch(testPath + 'server-info.php', { method: 'GET', cache: 'no-store' });
 
             if (resp.ok) {
-
-                console.log('找到有效的API路径:', testPath);
-
-                return testPath;
-
-            }
-
-            resp = await fetch(testPath + 'server-info.php', { method: 'HEAD', cache: 'no-store' });
-
-            if (resp.ok || resp.status === 405) {
-
-                console.log('找到有效的API路径:', testPath);
-
-                return testPath;
-
+                let valid = false;
+                try {
+                    const body = await resp.json();
+                    valid = !!(body && body.success === true);
+                } catch (_) {
+                    valid = false;
+                }
+                if (valid) {
+                    console.log('找到有效的API路径:', testPath);
+                    return testPath;
+                }
             }
 
         } catch (e) {
@@ -2471,7 +2609,7 @@ SecureTransferApp.prototype.initializeVoiceControls = function() {
         if (!this.voiceRecorder || this.voiceRecorder.state !== 'recording') {
             this.startVoiceRecording().catch((err) => {
                 console.error('startVoiceRecording failed:', err);
-                this.showNotification('Unable to start recording: ' + (err && err.message ? err.message : err), 'error');
+                this.showNotification('语音录制失败: ' + (err && err.message ? err.message : String(err)), 'error');
             });
         } else {
             this.stopVoiceRecording(true);
@@ -2485,7 +2623,7 @@ SecureTransferApp.prototype.initializeVoiceControls = function() {
 
 SecureTransferApp.prototype.startVoiceRecording = async function() {
     if (!this.voiceSupported) {
-        this.showNotification('Voice recording is not supported in this browser', 'warning');
+        this.showNotification('当前浏览器不支持语音录制', 'warning');
         return;
     }
 
@@ -2499,15 +2637,39 @@ SecureTransferApp.prototype.startVoiceRecording = async function() {
     const timer = elements.timer || null;
 
     try {
-        const activeStream = this.voiceStream && this.voiceStream.active ? this.voiceStream : await navigator.mediaDevices.getUserMedia({ audio: true });
+        let activeStream;
+        try {
+            activeStream = this.voiceStream && this.voiceStream.active ? this.voiceStream : await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (permissionError) {
+            if (permissionError.name === 'NotAllowedError') {
+                this.showNotification('请允许访问麦克风以录制语音', 'error');
+            } else if (permissionError.name === 'NotFoundError') {
+                this.showNotification('未找到可用的麦克风设备', 'error');
+            } else {
+                this.showNotification('无法访问麦克风: ' + (permissionError.message || '未知错误'), 'error');
+            }
+            throw permissionError;
+        }
         this.voiceStream = activeStream;
 
         const options = {};
         if (window.MediaRecorder && typeof MediaRecorder.isTypeSupported === 'function') {
-            if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
-                options.mimeType = 'audio/webm;codecs=opus';
-            } else if (MediaRecorder.isTypeSupported('audio/webm')) {
-                options.mimeType = 'audio/webm';
+            // 尝试多种音频格式，优先选择兼容性最好的
+            const supportedTypes = [
+                'audio/mp4',              // MP4音频 - 最广泛支持
+                'audio/mpeg',             // MP3 - 广泛支持
+                'audio/ogg;codecs=opus',  // OGG Opus - 高质量
+                'audio/ogg',              // OGG - 较好支持
+                'audio/webm;codecs=opus', // WebM Opus - 现代浏览器
+                'audio/webm'              // WebM - 备选
+            ];
+            
+            for (const type of supportedTypes) {
+                if (MediaRecorder.isTypeSupported(type)) {
+                    options.mimeType = type;
+                    console.log('Using audio format:', type);
+                    break;
+                }
             }
         }
 
@@ -2530,7 +2692,7 @@ SecureTransferApp.prototype.startVoiceRecording = async function() {
 
         recorder.addEventListener('error', (event) => {
             console.error('MediaRecorder error:', event.error || event);
-            this.showNotification('Voice recorder error: ' + (event.error && event.error.message ? event.error.message : 'unknown'), 'error');
+            this.showNotification('录音设备错误: ' + ((event.error && event.error.message) ? event.error.message : '未知错误'), 'error');
             this.voiceSendOnStop = false;
             try {
                 recorder.stop();
@@ -2561,13 +2723,19 @@ SecureTransferApp.prototype.startVoiceRecording = async function() {
         if (recordBtn) {
             recordBtn.disabled = false;
             recordBtn.classList.add('recording');
-            recordBtn.textContent = 'Stop';
+            // 使用 innerHTML 保持SVG图标
+            recordBtn.innerHTML = `
+                <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M6,6H18V18H6V6Z"/>
+                </svg>
+                停止
+            `;
         }
 
         recorder.start();
-    } catch (err) {
-        console.error('startVoiceRecording failed:', err);
-        this.showNotification('Unable to start recording: ' + (err && err.message ? err.message : err), 'error');
+    } catch (error) {
+        console.error('startVoiceRecording failed:', error);
+        this.showNotification('语音录制失败: ' + (error && error.message ? error.message : String(error)), 'error');
         this.cleanupVoiceStream();
         this.resetVoiceUI();
     }
@@ -2580,14 +2748,20 @@ SecureTransferApp.prototype.stopVoiceRecording = function(send = true) {
     const recordBtn = elements.recordBtn || null;
     if (recordBtn) {
         recordBtn.disabled = true;
-        recordBtn.textContent = 'Processing...';
+        // 使用 innerHTML 保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12,4V2A10,10 0 0,0 2,12H4A8,8 0 0,1 12,4Z"/>
+            </svg>
+            处理中...
+        `;
     }
 
     if (this.voiceRecorder && this.voiceRecorder.state === 'recording') {
         try {
             this.voiceRecorder.stop();
-        } catch (err) {
-            console.error('stopVoiceRecording failed:', err);
+        } catch (error) {
+            console.error('stopVoiceRecording failed:', error);
             this.voiceSendOnStop = false;
             this.cleanupVoiceStream();
             this.resetVoiceUI();
@@ -2605,8 +2779,8 @@ SecureTransferApp.prototype.cancelVoiceRecording = function() {
     if (this.voiceRecorder && this.voiceRecorder.state === 'recording') {
         try {
             this.voiceRecorder.stop();
-        } catch (err) {
-            console.error('cancelVoiceRecording failed:', err);
+        } catch (error) {
+            console.error('cancelVoiceRecording failed:', error);
         }
     } else {
         this.voiceChunks = [];
@@ -2614,7 +2788,7 @@ SecureTransferApp.prototype.cancelVoiceRecording = function() {
         this.resetVoiceUI();
     }
 
-    this.showNotification('Voice recording cancelled', 'info');
+    this.showNotification('已取消语音录制', 'info');
 };
 
 SecureTransferApp.prototype.handleVoiceRecorderStop = async function() {
@@ -2656,7 +2830,7 @@ SecureTransferApp.prototype.handleVoiceRecorderStop = async function() {
     }
 
     if (durationSeconds < 1 || chunks.length === 0) {
-        this.showNotification('Recording is too short', 'warning');
+        this.showNotification('录音时间太短', 'warning');
         if (recordBtn) {
             recordBtn.disabled = false;
         }
@@ -2667,7 +2841,13 @@ SecureTransferApp.prototype.handleVoiceRecorderStop = async function() {
 
     if (recordBtn) {
         recordBtn.disabled = true;
-        recordBtn.textContent = 'Uploading...';
+        // 使用 innerHTML 保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20Z"/>
+            </svg>
+            上传中...
+        `;
     }
 
     try {
@@ -2679,36 +2859,96 @@ SecureTransferApp.prototype.handleVoiceRecorderStop = async function() {
         }
 
         const blob = new Blob(chunks, { type: mimeType });
-        const fileName = `voice-${Date.now()}.webm`;
+        
+        // 根据MIME类型确定文件扩展名
+        let extension = 'webm';
+        if (mimeType.includes('ogg')) {
+            extension = 'ogg';
+        } else if (mimeType.includes('mp4')) {
+            extension = 'mp4';
+        } else if (mimeType.includes('mpeg')) {
+            extension = 'mp3';
+        } else if (mimeType.includes('wav')) {
+            extension = 'wav';
+        }
+        
+        const fileName = `voice-${Date.now()}.${extension}`;
+        
+        // 确保blob有内容
+        if (!blob || blob.size === 0) {
+            throw new Error('录音数据为空');
+        }
+        
+        console.log('Creating voice file:', {
+            fileName: fileName,
+            blobSize: blob.size,
+            blobType: blob.type,
+            mimeType: mimeType
+        });
+        
         let voiceFile;
         try {
-            voiceFile = new File([blob], fileName, { type: blob.type });
-        } catch (_) {
-            voiceFile = blob;
+            // 尝试创建File对象
+            voiceFile = new File([blob], fileName, { 
+                type: blob.type || mimeType,
+                lastModified: Date.now()
+            });
+            console.log('File object created successfully:', voiceFile.name, voiceFile.size);
+        } catch (fileError) {
+            console.warn('Failed to create File object, using Blob fallback:', fileError);
+            // 如果File构造函数不支持，使用Blob作为备用
+            voiceFile = new Blob([blob], { type: blob.type || mimeType });
+            
+            // 手动添加文件属性
             try {
-                Object.defineProperty(voiceFile, 'name', { value: fileName });
+                Object.defineProperty(voiceFile, 'name', { 
+                    value: fileName, 
+                    writable: false, 
+                    enumerable: true 
+                });
+                Object.defineProperty(voiceFile, 'lastModified', { 
+                    value: Date.now(), 
+                    writable: false, 
+                    enumerable: true 
+                });
             } catch (defineErr) {
-                try {
-                    voiceFile.name = fileName;
-                } catch (_) {}
-            }
-            try {
-                Object.defineProperty(voiceFile, 'lastModified', { value: Date.now() });
-            } catch (defineErr) {
-                try {
-                    voiceFile.lastModified = Date.now();
-                } catch (_) {}
+                console.warn('Failed to define file properties:', defineErr);
+                // 最后的备用方案
+                voiceFile.name = fileName;
+                voiceFile.lastModified = Date.now();
             }
         }
 
-        await this.uploadFile(voiceFile, {
+        // 检查房间ID
+        if (!this.currentRoom) {
+            throw new Error('请先加入房间');
+        }
+        
+        console.log('Uploading voice file:', {
+            fileName: voiceFile.name,
+            fileSize: voiceFile.size,
+            fileType: voiceFile.type,
+            duration: durationSeconds,
+            room: this.currentRoom
+        });
+
+        const uploadResult = await this.uploadFile(voiceFile, {
             isVoice: true,
             duration: durationSeconds,
             mime: blob.type || mimeType
         });
-    } catch (err) {
-        console.error('Failed to send voice message:', err);
-        this.showNotification('Failed to send voice message: ' + (err && err.message ? err.message : err), 'error');
+        
+        // 额外确保语音消息ID被记录
+        if (uploadResult && uploadResult.data && uploadResult.data.id) {
+            if (!this._ownMessageIds) {
+                this._ownMessageIds = new Set();
+            }
+            this._ownMessageIds.add(uploadResult.data.id);
+            console.log('Voice message ID recorded:', uploadResult.data.id);
+        }
+    } catch (error) {
+        console.error('Failed to send voice message:', error);
+        this.showNotification('语音发送失败: ' + (error && error.message ? error.message : String(error)), 'error');
     } finally {
         if (recordBtn) {
             recordBtn.disabled = false;
@@ -2723,7 +2963,7 @@ SecureTransferApp.prototype.resetVoiceUI = function() {
     const indicator = elements.indicator || null;
     const timer = elements.timer || null;
     const recordBtn = elements.recordBtn || null;
-    const initialLabel = elements.initialLabel && elements.initialLabel.length > 0 ? elements.initialLabel : 'Record';
+    const initialLabel = elements.initialLabel && elements.initialLabel.length > 0 ? elements.initialLabel : '语音';
 
     if (indicator) {
         indicator.style.display = 'none';
@@ -2737,7 +2977,14 @@ SecureTransferApp.prototype.resetVoiceUI = function() {
         recordBtn.disabled = false;
         recordBtn.classList.remove('recording');
         recordBtn.title = '';
-        recordBtn.textContent = initialLabel;
+        
+        // 使用 innerHTML 而不是 textContent 来保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+            </svg>
+            ${initialLabel}
+        `;
     }
 };
 
@@ -2760,20 +3007,387 @@ SecureTransferApp.prototype.cleanupVoiceStream = function() {
     if (this.voiceStream) {
         try {
             this.voiceStream.getTracks().forEach((track) => track.stop());
-        } catch (err) {
-            console.warn('Failed to stop voice stream tracks:', err);
+        } catch (error) {
+            console.warn('Failed to stop voice stream tracks:', error);
         }
     }
     this.voiceStream = null;
 };
 
 SecureTransferApp.prototype.formatVoiceDuration = function(seconds) {
-    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    // 增强的容错处理
+    let total = 0;
+    
+    if (seconds !== undefined && seconds !== null) {
+        const parsed = Number(seconds);
+        if (!isNaN(parsed) && parsed >= 0) {
+            total = Math.floor(parsed);
+        }
+    }
+    
+    // 处理超长时长（超过99分钟显示小时）
+    if (total >= 3600) {
+        const hours = Math.floor(total / 3600);
+        const mins = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+    }
+    
     const mins = Math.floor(total / 60);
     const secs = total % 60;
     const paddedMins = mins.toString().padStart(2, '0');
     const paddedSecs = secs.toString().padStart(2, '0');
     return paddedMins + ':' + paddedSecs;
+};
+
+// 新增：将语音消息泡泡转换为音频播控组件
+SecureTransferApp.prototype.transformToAudioPlayer = function(messageBubble, audioEl, fileInfo, cleanupCallback) {
+    try {
+        if (!messageBubble || !audioEl) {
+            console.warn('transformToAudioPlayer: missing required parameters');
+            return;
+        }
+
+        const bubbleContent = messageBubble.querySelector('.file-bubble-content');
+        const bubbleActions = messageBubble.querySelector('.bubble-actions');
+        
+        if (!bubbleContent || !bubbleActions) {
+            console.warn('transformToAudioPlayer: missing bubble elements');
+            return;
+        }
+
+        console.log('Transforming voice bubble to audio player...');
+
+        // 检查音频是否正在播放
+        const playIconMarkup = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
+            </svg>
+        `;
+        const pauseIconMarkup = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M14,19H18V5H14M6,19H10V5H6V19Z"/>
+            </svg>
+        `;
+
+        const duration = audioEl.duration || 0;
+        const durationText = this.formatDuration(duration);
+        const isPlaying = !(audioEl.paused || audioEl.ended);
+        const statusText = audioEl.ended
+            ? '播放结束'
+            : (isPlaying ? '正在播放' : (audioEl.currentTime > 0 ? '已暂停' : '准备播放'));
+        const controlIconMarkup = isPlaying ? pauseIconMarkup : playIconMarkup;
+
+        bubbleActions.style.display = 'none';
+
+        const existingPlayer = bubbleContent.querySelector('.audio-player-container');
+        if (existingPlayer) {
+            const statusEl = existingPlayer.querySelector('.audio-player-status');
+            const totalTimeEl = existingPlayer.querySelector('.audio-total-time');
+            const pauseBtn = existingPlayer.querySelector('.pause-btn');
+            if (statusEl) statusEl.textContent = statusText;
+            if (totalTimeEl) totalTimeEl.textContent = durationText;
+            if (pauseBtn) pauseBtn.innerHTML = controlIconMarkup;
+            return;
+        }
+        
+        // 创建完整的音频播控界面
+        const playerHTML = `
+            <div class="audio-player-container">
+                <div class="audio-player-header">
+                    <div class="audio-player-info">
+                        <svg class="audio-player-icon" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+                        </svg>
+                        <div class="audio-player-details">
+                            <div class="audio-player-title">语音消息</div>
+                            <div class="audio-player-status">${statusText}</div>
+                        </div>
+                    </div>
+                    <button type="button" class="audio-close-btn" title="关闭播放">
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"/>
+                        </svg>
+                    </button>
+                </div>
+                <div class="audio-progress-section">
+                    <div class="audio-progress-bar">
+                        <div class="audio-progress-fill"></div>
+                        <div class="audio-progress-handle"></div>
+                    </div>
+                    <div class="audio-time-display">
+                        <span class="audio-current-time">00:00</span>
+                        <span class="audio-total-time">${durationText}</span>
+                    </div>
+                </div>
+                <div class="audio-controls">
+                    <button type="button" class="audio-control-btn pause-btn">
+                        ${controlIconMarkup}
+                    </button>
+                </div>
+            </div>
+        `;
+
+        // 替换整个泡泡内容
+        bubbleContent.innerHTML = playerHTML;
+        bubbleActions.style.display = 'none'; // 隐藏原始操作区域
+
+        // 获取控制元素
+        const progressBar = bubbleContent.querySelector('.audio-progress-bar');
+        const progressFill = bubbleContent.querySelector('.audio-progress-fill');
+        const progressHandle = bubbleContent.querySelector('.audio-progress-handle');
+        const currentTimeEl = bubbleContent.querySelector('.audio-current-time');
+        const pauseBtn = bubbleContent.querySelector('.pause-btn');
+        const closeBtn = bubbleContent.querySelector('.audio-close-btn');
+
+        // 绑定暂停/播放按钮
+        if (pauseBtn) {
+            pauseBtn.addEventListener('click', () => {
+                if (audioEl.paused) {
+                    if (audioEl.ended) {
+                        audioEl.currentTime = 0;
+                    }
+                    // 恢复播放
+                    const playPromise = audioEl.play();
+                    if (playPromise !== undefined) {
+                        playPromise.then(() => {
+                            audioEl.dataset.state = 'playing';
+                            pauseBtn.innerHTML = pauseIconMarkup;
+                            const statusEl = bubbleContent.querySelector('.audio-player-status');
+                            if (statusEl) statusEl.textContent = '正在播放';
+                        }).catch(error => {
+                            console.error('Resume play failed:', error);
+                            // 播放失败时退出播放界面
+                            cleanupCallback();
+                        });
+                    } else {
+                        // 旧版浏览器
+                        audioEl.dataset.state = 'playing';
+                        pauseBtn.innerHTML = pauseIconMarkup;
+                        const statusEl = bubbleContent.querySelector('.audio-player-status');
+                        if (statusEl) statusEl.textContent = '正在播放';
+                    }
+                } else {
+                    // 暂停播放（不退出播放界面）
+                    audioEl.pause();
+                    audioEl.dataset.state = 'paused';
+                    pauseBtn.innerHTML = playIconMarkup;
+                    const statusEl = bubbleContent.querySelector('.audio-player-status');
+                    if (statusEl) statusEl.textContent = '已暂停';
+                }
+            });
+        }
+
+        // 绑定关闭按钮
+        if (closeBtn && typeof cleanupCallback === 'function') {
+            closeBtn.addEventListener('click', () => {
+                console.log('Close button clicked');
+                cleanupCallback();
+            });
+        }
+
+        // 绑定进度条点击
+        if (progressBar) {
+            progressBar.addEventListener('click', (e) => {
+                const rect = progressBar.getBoundingClientRect();
+                const clickX = e.clientX - rect.left;
+                const percentage = Math.max(0, Math.min(1, clickX / rect.width));
+                const newTime = percentage * audioEl.duration;
+                audioEl.currentTime = newTime;
+            });
+        }
+
+        // 更新进度条函数
+        const updateProgress = () => {
+            if (audioEl.duration && progressFill && progressHandle && currentTimeEl) {
+                const percentage = (audioEl.currentTime / audioEl.duration) * 100;
+                progressFill.style.width = percentage + '%';
+                progressHandle.style.left = percentage + '%';
+                currentTimeEl.textContent = this.formatDuration(audioEl.currentTime);
+            }
+        };
+
+        // 绑定时间更新事件
+        audioEl.ontimeupdate = updateProgress;
+        
+        // 初始更新
+        updateProgress();
+
+        console.log('Audio player transformation completed successfully');
+        
+    } catch (error) {
+        console.error('Error in transformToAudioPlayer:', error);
+    }
+};
+
+// 新增：获取语音消息的友好显示名称
+SecureTransferApp.prototype.getVoiceDisplayName = function(fileInfo) {
+    // 始终返回友好的显示名称，不显示技术格式
+    if (!fileInfo) {
+        return '语音消息';
+    }
+    
+    // 检查是否有自定义名称（但排除技术格式名称）
+    const name = fileInfo.name || '';
+    const filename = fileInfo.filename || '';
+    
+    // 技术格式名称列表
+    const technicalFormats = [
+        'webm', 'ogg', 'mp3', 'wav', 'mp4', 'm4a', 'aac',
+        'voice.webm', 'voice.ogg', 'voice.mp3', 'voice.wav',
+        'audio.webm', 'audio.ogg', 'audio.mp3', 'audio.wav'
+    ];
+    
+    // 检查名称是否为技术格式
+    const isNameTechnical = technicalFormats.some(format => 
+        name.toLowerCase() === format || 
+        name.toLowerCase().endsWith('.' + format) ||
+        name.toLowerCase().startsWith('voice-') ||
+        name.toLowerCase().startsWith('audio-')
+    );
+    
+    const isFilenameTechnical = technicalFormats.some(format => 
+        filename.toLowerCase().includes(format)
+    );
+    
+    // 如果名称不是技术格式且有意义，使用它
+    if (name && !isNameTechnical && name.length > 0 && name !== filename) {
+        return name;
+    }
+    
+    // 否则返回默认的友好名称
+    return '语音消息';
+};
+
+// 新增：格式化音频时长
+SecureTransferApp.prototype.formatDuration = function(seconds) {
+    if (!seconds || isNaN(seconds) || !isFinite(seconds)) {
+        return '00:00';
+    }
+    
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+};
+
+SecureTransferApp.prototype.getAudioErrorMessage = function(errorCode) {
+    const errorMessages = {
+        1: 'MEDIA_ERR_ABORTED - 播放被中止',
+        2: 'MEDIA_ERR_NETWORK - 网络错误',
+        3: 'MEDIA_ERR_DECODE - 解码错误',
+        4: 'MEDIA_ERR_SRC_NOT_SUPPORTED - 不支持的音频格式'
+    };
+    return errorMessages[errorCode] || '未知播放错误';
+};
+
+// 新增：检测浏览器音频支持情况
+SecureTransferApp.prototype.detectAudioSupport = function() {
+    if (this._audioSupportCache) {
+        return this._audioSupportCache;
+    }
+    
+    const testAudio = document.createElement('audio');
+    const formats = [
+        'audio/webm',
+        'audio/webm;codecs=opus',
+        'audio/ogg',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+        'audio/mpeg',
+        'audio/wav'
+    ];
+    
+    const support = {};
+    formats.forEach(format => {
+        const canPlay = testAudio.canPlayType(format);
+        support[format] = canPlay;
+        console.log(`Audio support - ${format}: ${canPlay}`);
+    });
+    
+    this._audioSupportCache = support;
+    return support;
+};
+
+// 新增：获取最佳支持的音频格式
+SecureTransferApp.prototype.getBestAudioFormat = function(originalMime) {
+    const support = this.detectAudioSupport();
+    
+    // 如果原始格式有很好的支持，优先使用
+    if (originalMime && support[originalMime] === 'probably') {
+        console.log(`Using original format (probably supported): ${originalMime}`);
+        return originalMime;
+    }
+    
+    // 按兼容性和质量排序的优先级列表
+    const priorities = [
+        { format: 'audio/wav', score: 10 },           // 最广泛支持，无损
+        { format: 'audio/mpeg', score: 9 },           // MP3，广泛支持，有损但兼容性好
+        { format: 'audio/mp4', score: 8 },            // MP4音频，现代浏览器支持好
+        { format: originalMime, score: 7 },           // 原始格式
+        { format: 'audio/ogg', score: 6 },            // OGG，开源格式
+        { format: 'audio/webm', score: 5 },           // WebM，现代格式但兼容性一般
+        { format: 'audio/webm;codecs=opus', score: 4 },
+        { format: 'audio/ogg;codecs=opus', score: 3 }
+    ];
+    
+    // 过滤掉重复的格式并按支持度排序
+    const uniqueFormats = [];
+    const seen = new Set();
+    
+    for (const item of priorities) {
+        if (item.format && !seen.has(item.format)) {
+            seen.add(item.format);
+            const supportLevel = support[item.format] || '';
+            uniqueFormats.push({
+                format: item.format,
+                score: item.score,
+                support: supportLevel,
+                priority: supportLevel === 'probably' ? 100 : (supportLevel === 'maybe' ? 50 : 0)
+            });
+        }
+    }
+    
+    // 按优先级排序（支持度 + 格式质量分数）
+    uniqueFormats.sort((a, b) => (b.priority + b.score) - (a.priority + a.score));
+    
+    console.log('Audio format candidates:', uniqueFormats);
+    
+    // 返回最佳格式
+    const bestFormat = uniqueFormats[0];
+    if (bestFormat && bestFormat.priority > 0) {
+        console.log(`Best audio format: ${bestFormat.format} (support: ${bestFormat.support})`);
+        return bestFormat.format;
+    }
+    
+    // 如果都不支持，返回WAV作为最后备选
+    console.log('No supported audio format found, using WAV as fallback');
+    return 'audio/wav';
+};
+
+// 新增：验证音频数据完整性
+SecureTransferApp.prototype.validateAudioData = function(blob, expectedMime) {
+    if (!blob || blob.size === 0) {
+        return { valid: false, error: '音频数据为空' };
+    }
+    
+    // 检查最小文件大小（音频文件通常至少几KB）
+    if (blob.size < 100) {
+        return { valid: false, error: '音频文件太小，可能损坏' };
+    }
+    
+    // 检查MIME类型
+    const actualMime = blob.type;
+    if (!actualMime && !expectedMime) {
+        return { valid: false, error: '无法确定音频格式' };
+    }
+    
+    // 检查是否为音频MIME类型
+    const mimeToCheck = actualMime || expectedMime;
+    if (mimeToCheck && !mimeToCheck.startsWith('audio/') && mimeToCheck !== 'application/octet-stream') {
+        return { valid: false, error: `不是音频格式: ${mimeToCheck}` };
+    }
+    
+    return { valid: true };
 };
 
 SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, fileInfo) {
@@ -2786,9 +3400,28 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
     button.dataset.playLabel = playLabel;
     button.dataset.stopLabel = stopLabel;
 
+    // 获取消息泡泡容器
+    const messageBubble = button.closest('.message-bubble');
+    const bubbleContent = messageBubble ? messageBubble.querySelector('.file-bubble-content') : null;
+    const bubbleActions = messageBubble ? messageBubble.querySelector('.bubble-actions') : null;
+    
+    // 保存原始内容
+    let originalBubbleContent = null;
+    let originalBubbleActions = null;
+    if (bubbleContent) {
+        originalBubbleContent = bubbleContent.innerHTML;
+    }
+    if (bubbleActions) {
+        originalBubbleActions = bubbleActions.innerHTML;
+    }
+
     const cleanup = () => {
         audioEl.onended = null;
         audioEl.onpause = null;
+        audioEl.onerror = null;
+        audioEl.onloadstart = null;
+        audioEl.oncanplay = null;
+        audioEl.ontimeupdate = null;
         if (audioEl.dataset.objectUrl) {
             URL.revokeObjectURL(audioEl.dataset.objectUrl);
             audioEl.removeAttribute('data-object-url');
@@ -2804,33 +3437,99 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
         } catch (_) {}
         audioEl.removeAttribute('src');
         audioEl.style.display = 'none';
-        button.textContent = playLabel;
+        
+        // 恢复原始泡泡内容
+        if (bubbleContent && originalBubbleContent) {
+            bubbleContent.innerHTML = originalBubbleContent;
+        }
+        if (bubbleActions && originalBubbleActions) {
+            bubbleActions.innerHTML = originalBubbleActions;
+            bubbleActions.style.display = ''; // 确保显示操作区域
+            
+            // 重新绑定播放按钮事件
+            const newPlayBtn = bubbleActions.querySelector('.voice-play-btn');
+            const newAudioEl = bubbleActions.querySelector('.voice-audio');
+            if (newPlayBtn && newAudioEl) {
+                newPlayBtn.addEventListener('click', () => this.playVoiceMessage(newPlayBtn, newAudioEl, fileInfo));
+            }
+        }
+        
+        // 标记为已播放过的泡泡
+        if (messageBubble) {
+            messageBubble.classList.add('voice-played');
+        }
     };
 
     if (audioEl.dataset.state === 'playing') {
-        cleanup();
+        audioEl.pause();
+        audioEl.dataset.state = 'paused';
+        if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+            this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+        }
         return;
     }
 
     button.disabled = true;
     button.textContent = 'Loading...';
     audioEl.dataset.state = 'loading';
+    if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+        this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+    }
 
     try {
         let blob = this.voiceCache ? this.voiceCache.get(fileInfo.filename) : null;
+        let responseContentType = null; // 在外部定义变量
+        
         if (!blob) {
             const downloadUrl = this.getApiUrl('download.php') + `?room=${encodeURIComponent(this.currentRoom)}&file=${encodeURIComponent(fileInfo.filename)}`;
-            const response = await fetch(downloadUrl);
+            console.log('Downloading audio from:', downloadUrl);
+            
+            // 改进的fetch配置，处理CORS和缓存问题
+            const response = await fetch(downloadUrl, {
+                method: 'GET',
+                mode: 'cors', // 明确设置CORS模式
+                cache: 'no-cache',
+                credentials: 'same-origin', // 包含同源凭据
+                headers: {
+                    'Accept': 'audio/*, application/octet-stream, */*',
+                    'Cache-Control': 'no-cache'
+                }
+            });
+            
             if (!response.ok) {
-                throw new Error('Download failed');
+                const errorText = await response.text().catch(() => '');
+                throw new Error(`Download failed: ${response.status} ${response.statusText}${errorText ? ' - ' + errorText : ''}`);
+            }
+
+            // 检查响应的Content-Type和其他重要头部
+            responseContentType = response.headers.get('Content-Type');
+            const contentLength = response.headers.get('Content-Length');
+            const accessControlHeaders = {
+                'Access-Control-Allow-Origin': response.headers.get('Access-Control-Allow-Origin'),
+                'Access-Control-Allow-Methods': response.headers.get('Access-Control-Allow-Methods'),
+                'Access-Control-Allow-Headers': response.headers.get('Access-Control-Allow-Headers')
+            };
+            
+            console.log('Server response headers:', {
+                'Content-Type': responseContentType,
+                'Content-Length': contentLength,
+                'CORS': accessControlHeaders
+            });
+            
+            // 验证响应内容
+            if (contentLength && parseInt(contentLength) === 0) {
+                throw new Error('服务器返回空文件');
             }
 
             if (fileInfo.encrypted && window.encryption && window.encryption.isSupported && window.encryption.roomKey) {
                 const buffer = await response.arrayBuffer();
+                console.log('Downloaded encrypted buffer size:', buffer.byteLength);
                 const encryptedBlob = new Blob([buffer], { type: 'application/octet-stream' });
-                blob = await window.encryption.decryptFile(encryptedBlob, fileInfo.name || 'voice.webm');
+                blob = await window.encryption.decryptFile(encryptedBlob, fileInfo.name || 'voice');
+                console.log('Decrypted blob:', blob ? `${blob.size} bytes, type: ${blob.type}` : 'null');
             } else {
                 blob = await response.blob();
+                console.log('Downloaded blob:', blob ? `${blob.size} bytes, type: ${blob.type}` : 'null');
             }
 
             if (!blob) {
@@ -2842,28 +3541,236 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
             }
         }
 
-        const objectUrl = URL.createObjectURL(blob);
-        audioEl.src = objectUrl;
-        audioEl.dataset.objectUrl = objectUrl;
-        audioEl.dataset.state = 'playing';
-        audioEl.style.display = 'block';
-        button.textContent = stopLabel;
+        // 如果blob没有正确的MIME类型，尝试从响应头或fileInfo中获取
+        if (!blob.type || blob.type === 'application/octet-stream') {
+            let correctMimeType = responseContentType;
+            if (!correctMimeType || correctMimeType === 'application/octet-stream') {
+                correctMimeType = fileInfo.mime || fileInfo.type || 'audio/webm';
+            }
+            console.log('Correcting blob MIME type to:', correctMimeType);
+            blob = new Blob([blob], { type: correctMimeType });
+        }
 
-        audioEl.onended = () => cleanup();
-        audioEl.onpause = () => {
-            if (audioEl.dataset.state === 'playing') {
-                cleanup();
+        // 智能音频格式处理
+        let originalMimeType = blob.type;
+        if (!originalMimeType || originalMimeType === 'application/octet-stream') {
+            // 尝试从 fileInfo 获取 MIME 类型
+            originalMimeType = fileInfo.mime || fileInfo.type || 'audio/webm';
+        }
+
+        console.log('=== 音频播放调试信息 ===');
+        console.log('Original MIME type:', originalMimeType);
+        console.log('Blob size:', blob.size);
+        console.log('FileInfo:', fileInfo);
+        console.log('Response Content-Type:', responseContentType);
+
+        // 使用智能格式检测获取最佳支持的格式
+        const bestMimeType = this.getBestAudioFormat(originalMimeType);
+        console.log('Selected best format:', bestMimeType);
+
+        // 验证音频数据完整性
+        const validation = this.validateAudioData(blob, originalMimeType);
+        if (!validation.valid) {
+            throw new Error(validation.error);
+        }
+        
+        // 创建优化的blob，确保正确的MIME类型
+        const finalBlob = new Blob([blob], { type: bestMimeType });
+        
+        // 再次验证最终的blob
+        if (!finalBlob || finalBlob.size === 0) {
+            throw new Error('音频数据处理后无效');
+        }
+
+        const objectUrl = URL.createObjectURL(finalBlob);
+        audioEl.dataset.objectUrl = objectUrl;
+        audioEl.dataset.state = 'loading';
+        
+        // 重置重试计数
+        audioEl.dataset.retryCount = '0';
+        
+        // 配置音频元素以提高兼容性
+        audioEl.crossOrigin = 'anonymous'; // 处理CORS问题
+        audioEl.preload = 'metadata'; // 预加载元数据
+        audioEl.controls = false; // 确保不显示默认控件
+        
+        // 添加音频格式支持检测
+        console.log('Audio element canPlayType results:');
+        console.log('- Original format:', audioEl.canPlayType(originalMimeType));
+        console.log('- Best format:', audioEl.canPlayType(bestMimeType));
+        console.log('- WAV:', audioEl.canPlayType('audio/wav'));
+        console.log('- MP3:', audioEl.canPlayType('audio/mpeg'));
+        
+        // 设置错误处理，包含增强的重试机制
+        audioEl.onerror = (e) => {
+            console.error('Audio error:', e, audioEl.error);
+            
+            const retryCount = parseInt(audioEl.dataset.retryCount || '0');
+            if (retryCount < 5) { // 增加重试次数
+                audioEl.dataset.retryCount = String(retryCount + 1);
+                console.log(`Retrying audio playback (attempt ${retryCount + 1})...`);
+                
+                // 更全面的格式降级策略
+                const fallbackStrategies = [
+                    { mime: 'audio/wav', desc: 'WAV format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/mpeg', desc: 'MP3 format', crossOrigin: 'anonymous' }, 
+                    { mime: 'audio/mp4', desc: 'MP4 format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/ogg', desc: 'OGG format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/webm', desc: 'WebM format', crossOrigin: null },
+                    { mime: '', desc: 'No MIME type', crossOrigin: null } // 最后尝试不设置MIME类型
+                ];
+                
+                const strategy = fallbackStrategies[retryCount] || fallbackStrategies[fallbackStrategies.length - 1];
+                console.log(`Trying fallback strategy ${retryCount + 1}: ${strategy.desc}`);
+                
+                // 创建新的blob，如果是最后一次尝试则不设置MIME类型
+                const fallbackBlob = strategy.mime ? 
+                    new Blob([blob], { type: strategy.mime }) : 
+                    blob;
+                
+                // 配置CORS设置
+                if (strategy.crossOrigin !== undefined) {
+                    audioEl.crossOrigin = strategy.crossOrigin;
+                }
+                    
+                const newObjectUrl = URL.createObjectURL(fallbackBlob);
+                
+                // 清理旧的URL
+                if (audioEl.dataset.objectUrl) {
+                    URL.revokeObjectURL(audioEl.dataset.objectUrl);
+                }
+                
+                audioEl.dataset.objectUrl = newObjectUrl;
+                audioEl.src = newObjectUrl;
+                
+                // 重置音频元素状态
+                audioEl.currentTime = 0;
+                audioEl.load();
+                return;
+            }
+            
+            console.error('All audio format attempts failed');
+            
+            // 提供更详细的错误信息和建议
+            let errorMsg = '音频播放失败';
+            if (audioEl.error) {
+                const errorCode = audioEl.error.code;
+                const errorDetails = this.getAudioErrorMessage(errorCode);
+                errorMsg = `播放错误 (${errorCode}): ${errorDetails}`;
+                
+                // 根据错误类型提供具体建议
+                if (errorCode === 4) { // MEDIA_ERR_SRC_NOT_SUPPORTED
+                    errorMsg += '\n建议：尝试使用不同的浏览器或更新浏览器版本';
+                }
+            } else {
+                errorMsg = '音频格式不兼容，建议重新录制或使用其他浏览器';
+            }
+            
+            this.showNotification(errorMsg, 'error');
+            cleanup();
+        };
+
+        // 添加更多事件监听器用于调试
+        audioEl.onloadstart = () => {
+            console.log('Audio load started');
+        };
+        
+        audioEl.onloadedmetadata = () => {
+            console.log('Audio metadata loaded, duration:', audioEl.duration);
+            if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+            }
+        };
+        
+        audioEl.onloadeddata = () => {
+            console.log('Audio data loaded');
+        };
+        
+        // 设置加载完成处理
+        audioEl.oncanplay = () => {
+            console.log('Audio can play, duration:', audioEl.duration, 'readyState:', audioEl.readyState);
+            if (audioEl.dataset.state === 'loading') {
+                audioEl.dataset.state = 'playing';
+                audioEl.style.display = 'block';
+                button.textContent = stopLabel;
+                
+                audioEl.onended = () => {
+                    console.log('Audio playback ended naturally');
+                    audioEl.dataset.state = 'paused';
+                    if (messageBubble) {
+                        messageBubble.classList.add('voice-played');
+                    }
+                    if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                        this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                    }
+                };
+                // 移除自动cleanup的onpause事件，让用户手动控制暂停
+                audioEl.onpause = null;
+                
+                // 添加播放前的额外检查
+                const canPlayPromise = audioEl.play();
+                if (canPlayPromise !== undefined) {
+                    canPlayPromise.then(() => {
+                        console.log('Audio playback started successfully');
+                        // 播放成功后进行UI转换
+                    try {
+                                if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                                    this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                                }
+                    } catch (transformError) {
+                        console.warn('Failed to transform to audio player:', transformError);
+                    }
+                    }).catch(playError => {
+                        console.error('Play promise rejected:', playError);
+                        
+                        // 根据错误类型提供具体的解决建议
+                        let errorMsg = '播放失败';
+                        if (playError.name === 'NotAllowedError') {
+                            errorMsg = '播放被阻止，请点击页面后重试';
+                        } else if (playError.name === 'NotSupportedError') {
+                            errorMsg = '音频格式不支持，尝试重新录制';
+                        } else if (playError.name === 'AbortError') {
+                            errorMsg = '播放被中断';
+                        } else {
+                            errorMsg = '播放失败: ' + (playError.message || '未知错误');
+                        }
+                        
+                        this.showNotification(errorMsg, 'error');
+                        cleanup();
+                    });
+                } else {
+                    // 旧版浏览器的兼容处理
+                    console.log('Audio play() does not return a promise (legacy browser)');
+                        try {
+                            if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                                this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                            }
+                        } catch (transformError) {
+                            console.warn('Failed to transform to audio player:', transformError);
+                        }
+                }
             }
         };
 
-        await audioEl.play();
-    } catch (err) {
-        console.error('Failed to play voice message:', err);
-        this.showNotification('Failed to play voice message: ' + (err && err.message ? err.message : err), 'error');
+        // 在设置源之前，检查浏览器兼容性并给出提示
+        const audioSupport = this.detectAudioSupport();
+        const hasAnySupport = Object.values(audioSupport).some(support => support === 'probably' || support === 'maybe');
+        
+        if (!hasAnySupport) {
+            console.warn('Browser has limited audio support');
+            this.showNotification('浏览器音频支持有限，可能无法播放语音消息', 'warning');
+        }
+
+        // 设置源并开始加载
+        audioEl.src = objectUrl;
+        audioEl.load(); // 强制重新加载
+    } catch (error) {
+        console.error('Failed to play voice message:', error);
+        this.showNotification('播放失败: ' + (error && error.message ? error.message : String(error)), 'error');
         cleanup();
     } finally {
         button.disabled = false;
-        if (audioEl.dataset.state !== 'playing') {
+        if (audioEl.dataset.state !== 'playing' && audioEl.dataset.state !== 'loading') {
             cleanup();
         }
     }
@@ -2915,130 +3822,52 @@ SecureTransferApp.prototype.copyTextToClipboard = function(text) {
 
 SecureTransferApp.prototype.updateEncryptionStatus = function() {
 
-    const icon = document.getElementById('encryptionIcon');
+    const encryptionBtn = document.getElementById('encryptionBtn');
+    const encryptionIcon = document.getElementById('encryptionIcon');
+    const encryptionText = document.getElementById('encryptionText');
 
-    const textEl = document.getElementById('encryptionText');
-
-    if (!icon || !textEl) {
-
+    if (!encryptionBtn || !encryptionIcon || !encryptionText) {
         return;
-
     }
-
-
-
-    const iconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
-
-    const container = icon.parentElement;
 
     const encryption = window.encryption;
+    const lockedIconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
+    const unlockedIconMarkup = '<path d="M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10A2,2 0 0,1 6,8H15V6A3,3 0 0,0 12,3A3,3 0 0,0 9,6H7A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,17A2,2 0 0,0 14,15A2,2 0 0,0 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17Z"/>';
 
-
-
-    icon.innerHTML = iconMarkup;
-
-
+    // 移除所有状态类
+    encryptionBtn.classList.remove('enabled', 'disabled');
 
     if (!encryption || !encryption.isSupported) {
-
-        textEl.textContent = '端到端加密不可用';
-
-        if (container) container.style.color = '#F44336';
-
-        try { this.ensureToggleE2EEButton(); } catch (_) {}
-
+        encryptionIcon.innerHTML = unlockedIconMarkup;
+        encryptionText.textContent = '不可用';
+        encryptionBtn.classList.add('disabled');
+        encryptionBtn.disabled = true;
+        encryptionBtn.title = '当前环境不支持加密';
         return;
-
     }
-
-
 
     const enabled = !!(this.currentEncryption && this.currentEncryption.enabled && encryption.roomKey);
-
     if (enabled) {
-
-        textEl.textContent = '端到端加密已开启';
-
-        if (container) container.style.color = '#4CAF50';
-
+        encryptionIcon.innerHTML = lockedIconMarkup;
+        encryptionText.textContent = '已加密';
+        encryptionBtn.classList.add('enabled');
+        encryptionBtn.disabled = false;
+        encryptionBtn.title = '房间加密已启用，点击切换';
     } else {
-
-        textEl.textContent = '当前为明文传输';
-
-        if (container) container.style.color = '#FF9800';
-
+        encryptionIcon.innerHTML = unlockedIconMarkup;
+        encryptionText.textContent = '未加密';
+        encryptionBtn.classList.add('disabled');
+        encryptionBtn.disabled = false;
+        encryptionBtn.title = '未加密模式，点击启用加密';
     }
-
-
-
-    try { this.ensureToggleE2EEButton(); } catch (_) {}
 
 };
 
 
 
 SecureTransferApp.prototype.ensureToggleE2EEButton = function() {
-
-    try {
-
-        const status = document.querySelector('.encryption-status');
-
-        if (!status) return;
-
-        let btn = document.getElementById('toggleE2EEBtn');
-
-        if (!btn) {
-
-            btn = document.createElement('button');
-
-            btn.id = 'toggleE2EEBtn';
-
-            btn.className = 'btn-primary';
-
-            btn.style.marginLeft = '8px';
-
-            btn.addEventListener('click', () => this.toggleE2EE());
-
-            status.appendChild(btn);
-
-        }
-
-
-
-        const encryption = window.encryption || {};
-
-        const supported = !!encryption.isSupported;
-
-        const hasRoom = !!this.currentRoom;
-
-        const on = supported && hasRoom && this.currentEncryption && this.currentEncryption.enabled && !!encryption.roomKey;
-
-
-
-        btn.disabled = !supported || !hasRoom;
-
-        if (!supported) {
-
-            btn.textContent = '加密不可用';
-
-            btn.title = '当前环境不支持端到端加密';
-
-        } else if (!hasRoom) {
-
-            btn.textContent = '开启加密';
-
-            btn.title = '加入房间后可开启端到端加密';
-
-        } else {
-
-            btn.textContent = on ? '关闭加密' : '开启加密';
-
-            btn.title = on ? '切换为明文传输' : '为当前房间开启端到端加密';
-
-        }
-
-    } catch (_) {}
-
+    // 不再需要动态创建按钮，因为我们现在使用固定的加密按钮
+    return;
 };
 
 
@@ -3133,11 +3962,11 @@ SecureTransferApp.prototype.syncEncryptionState = async function(serverState) {
 
         }
 
-    } catch (err) {
+    } catch (error) {
 
-        console.error('同步加密状态失败:', err);
+        console.error('同步加密状态失败:', error);
 
-        this.showNotification('同步加密状态失败: ' + (err && err.message ? err.message : err), 'error');
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
     }
 
@@ -3423,9 +4252,9 @@ SecureTransferApp.prototype.registerClientPresence = async function(options = {}
 
         return data;
 
-    } catch (err) {
+    } catch (error) {
 
-        console.warn('client ping failed:', err);
+        console.warn('client ping failed:', error);
 
         return null;
 
@@ -3455,7 +4284,7 @@ SecureTransferApp.prototype.startClientHeartbeat = function() {
 
     this.clientPing();
 
-    this.clientHeartbeatTimer = setInterval(() => this.clientPing(), 15000);
+    this.clientHeartbeatTimer = setInterval(() => this.clientPing(), 30000);
 
 };
 
@@ -3469,8 +4298,53 @@ SecureTransferApp.prototype.refreshClientsPeriodically = function() {
 
     }
 
-    this.clientsRefreshTimer = setInterval(() => this.loadClients(), 10000);
+    this.clientsRefreshTimer = setInterval(() => this.loadClients(), 30000);
 
+};
+
+
+// Optimize polling and heartbeats based on page visibility and network status
+SecureTransferApp.prototype.setupLifecycleHandlers = function() {
+    const stopTimers = () => {
+        try { this.stopPolling(); } catch (_) {}
+        if (this.clientHeartbeatTimer) {
+            clearInterval(this.clientHeartbeatTimer);
+            this.clientHeartbeatTimer = null;
+        }
+        if (this.clientsRefreshTimer) {
+            clearInterval(this.clientsRefreshTimer);
+            this.clientsRefreshTimer = null;
+        }
+        // 停止客户端时长更新定时器
+        this.stopClientsTickerTimer();
+    };
+
+    const startTimers = () => {
+        if (!this.currentRoom) return;
+        try { this.startPolling(); } catch (_) {}
+        try { this.startClientHeartbeat(); } catch (_) {}
+        try { this.refreshClientsPeriodically(); } catch (_) {}
+    };
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stopTimers();
+        } else {
+            this.loadHistory(true).catch(() => {});
+            startTimers();
+        }
+    });
+
+    window.addEventListener('offline', () => {
+        stopTimers();
+        try { this.showNotification('网络已断开', 'warning'); } catch (_) {}
+    });
+
+    window.addEventListener('online', () => {
+        this.loadHistory(true).catch(() => {});
+        startTimers();
+        try { this.showNotification('网络已恢复', 'info'); } catch (_) {}
+    });
 };
 
 
@@ -3515,7 +4389,7 @@ SecureTransferApp.prototype.loadClients = async function() {
 
         }
 
-    } catch (err) {
+    } catch (error) {
 
         console.warn('loadClients failed:', err);
 
@@ -3575,15 +4449,15 @@ SecureTransferApp.prototype.toggleE2EE = async function() {
 
         this.updateURL();
 
-        const message = enable ? '已开启端到端加密，所有设备将同步使用新密钥' : '已切换为明文传输';
+        const message = enable ? '已开启房间加密，房间内设备将同步使用新密钥' : '已切换为明文传输';
 
         this.showNotification(message, enable ? 'success' : 'info');
 
-    } catch (err) {
+    } catch (error) {
 
-        console.error('切换加密失败:', err);
+        console.error('切换加密失败:', error);
 
-        this.showNotification('切换加密失败: ' + (err && err.message ? err.message : err), 'error');
+        this.showNotification('切换加密失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
         this.updateEncryptionStatus();
 
@@ -3597,7 +4471,7 @@ SecureTransferApp.prototype.handleForcedDisconnect = function() {
 
     try {
 
-        this.showNotification('你已被移出房间', 'error');
+        this.showNotification('当前设备已被断开连接', 'warning');
 
     } catch (_) {}
 
@@ -3667,7 +4541,8 @@ SecureTransferApp.prototype.renderClients = function(clients) {
 
 
 
-    const now = Math.floor(Date.now() / 1000);
+    // Use calibrated 'now' to avoid server/client clock skew
+    const now = Math.floor(Date.now() / 1000) + (this.serverTimeDeltaSec || 0);
 
     const html = clients
 
@@ -3683,15 +4558,28 @@ SecureTransferApp.prototype.renderClients = function(clients) {
 
             const meTag = isMe ? '<span class="tag">本机</span>' : '';
 
-            const seconds = Math.max(0, now - (client.last_seen || now));
+            const lastSeenTs = Number(client.last_seen || now);
+            const joinedTs = Number(client.joined_at || lastSeenTs);
+            
+            // 确保时间计算的稳定性
+            let seconds = Math.max(0, now - joinedTs);
+            
+            // 防止时间跳跃导致的异常值
+            if (seconds > 86400) { // 超过24小时，可能是时间同步问题
+                seconds = Math.max(0, lastSeenTs - joinedTs);
+            }
+            
+            const rel = seconds < 60 ? `${seconds}s` : 
+                       seconds < 3600 ? `${Math.floor(seconds / 60)}m` : 
+                       `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`;
 
-            const rel = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m`;
-
-            const ua = this.escapeHtml((client.ua || '').split(')')[0].slice(0, 48));
+            const ua = this.escapeHtml(String(client.ua || ''));
+            const ip = this.escapeHtml(String(client.ip || ''));
+            const ipHtml = ip ? ` <span class=\"ip\">(${ip})</span>` : '';
 
             const kickBtn = !isMe ? `<button type="button" class="btn-link kick-client" data-client="${this.escapeHtml(idFull)}">断开</button>` : '';
 
-            return `<div class="client-item" data-client="${this.escapeHtml(idFull)}"><span class="cid">${idShort}</span> ${meTag}<span class="ago">${rel}前</span><span class="u">${ua}</span>${kickBtn}</div>`;
+            return `<div class="client-item" data-client="${this.escapeHtml(idFull)}" data-joined="${joinedTs}"><span class="cid">${idShort}</span> ${meTag}<span class="ago">已在线 ${rel}</span><span class="u">${ua}</span>${kickBtn}</div>`;
 
         })
 
@@ -3703,6 +4591,26 @@ SecureTransferApp.prototype.renderClients = function(clients) {
 
     this.attachClientActions();
 
+    // Append IP addresses next to UA in the rendered list
+    try {
+        const ipMap = new Map((Array.isArray(clients) ? clients : []).map(c => [String(c.id || ''), String(c.ip || '')]));
+        document.querySelectorAll('#clientsList .client-item').forEach(el => {
+            const id = el.getAttribute('data-client') || '';
+            const ip = ipMap.get(id);
+            if (ip) {
+                const u = el.querySelector('.u');
+                if (u && !u.querySelector('.ip')) {
+                    const span = document.createElement('span');
+                    span.className = 'ip';
+                    span.textContent = ` (${ip})`;
+                    u.appendChild(span);
+                }
+            }
+        });
+    } catch (_) {}
+
+    // Start local ticker to update online durations without extra network calls
+    this.startClientsTickerTimer();
 };
 
 
@@ -3785,11 +4693,11 @@ SecureTransferApp.prototype.kickClient = async function(targetId) {
 
         this.showNotification('已断开指定设备', 'success');
 
-    } catch (err) {
+    } catch (error) {
 
-        console.error('断开设备失败:', err);
+        console.error('断开设备失败:', error);
 
-        this.showNotification('断开设备失败: ' + (err && err.message ? err.message : err), 'error');
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
     }
 
@@ -3801,10 +4709,44 @@ SecureTransferApp.prototype.updateURL = function() {
 
     if (!this.currentRoom) return;
 
-    const url = `${window.location.origin}${window.location.pathname}?room=${this.currentRoom}`;
-
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', this.currentRoom);
     window.history.replaceState({}, '', url);
 
+};
+
+
+// Update or create a persistent badge showing the current room in the header
+SecureTransferApp.prototype.updateRoomBadge = function() {
+    try {
+        const headerActions = document.querySelector('.header .header-content .header-actions');
+        if (!headerActions) return;
+        const roomInfo = headerActions.querySelector('.room-info');
+        let badge = document.getElementById('currentRoomBadge');
+        if (!badge) {
+            const wrap = document.createElement('div');
+            wrap.className = 'room-badge';
+            const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            icon.setAttribute('class', 'icon');
+            icon.setAttribute('viewBox', '0 0 24 24');
+            icon.setAttribute('fill', 'currentColor');
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            path.setAttribute('d', 'M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M11,17H13V15H11V17M11,7H13V13H11V7Z');
+            icon.appendChild(path);
+            badge = document.createElement('span');
+            badge.id = 'currentRoomBadge';
+            wrap.appendChild(icon);
+            wrap.appendChild(badge);
+            // insert near the left of header actions
+            if (roomInfo && roomInfo.nextSibling) {
+                headerActions.insertBefore(wrap, roomInfo.nextSibling);
+            } else {
+                headerActions.appendChild(wrap);
+            }
+        }
+        badge.textContent = '';
+        badge.style.display = 'none';
+    } catch (_) {}
 };
 
 
@@ -3813,7 +4755,7 @@ SecureTransferApp.prototype.copyRoomLink = function() {
 
     if (!this.currentRoom) {
 
-        this.showNotification('请先加入房间', 'error');
+        this.showNotification('当前没有房间', 'error');
 
         return;
 
@@ -3849,10 +4791,6 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
 
             const url = new URL(rawValue.startsWith('http') ? rawValue : `${window.location.origin}/${rawValue}`);
 
-            window.location.href = url.toString();
-
-            return;
-
         }
 
 
@@ -3867,7 +4805,7 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
 
             !/^[a-f0-9]{16}$/.test(roomId)) {
 
-            this.showNotification('房间格式无效，仅支持 6 位数字或 3-12 位字母数字', 'error');
+            this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
 
             return;
 
@@ -3882,6 +4820,11 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
         this.lastMessageId = 0;
 
         this.lastClearId = null;
+        
+        // 清空自己消息ID记录
+        if (this._ownMessageIds) {
+            this._ownMessageIds.clear();
+        }
 
         if (this.voiceCache) {
 
@@ -3903,7 +4846,7 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
 
         this.clearHistoryDisplay();
 
-        await this.loadHistory();
+        await this.loadHistory(true);
 
         this.startPolling();
 
@@ -3921,7 +4864,7 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
 
         console.error('加入房间失败:', error);
 
-        this.showNotification('加入房间失败: ' + (error && error.message ? error.message : error), 'error');
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
     }
 
@@ -3942,6 +4885,11 @@ SecureTransferApp.prototype.createNewRoom = async function() {
         this.currentRoom = roomId;
 
         this.lastMessageId = 0;
+        
+        // 清空自己消息ID记录
+        if (this._ownMessageIds) {
+            this._ownMessageIds.clear();
+        }
 
         this.lastClearId = null;
 
@@ -3967,7 +4915,7 @@ SecureTransferApp.prototype.createNewRoom = async function() {
 
         this.clearHistoryDisplay();
 
-        await this.loadHistory();
+        await this.loadHistory(true);
 
         this.startPolling();
 
@@ -3985,7 +4933,7 @@ SecureTransferApp.prototype.createNewRoom = async function() {
 
         console.error('创建房间失败:', error);
 
-        this.showNotification('创建房间失败: ' + (error && error.message ? error.message : error), 'error');
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
     }
 
@@ -3993,3 +4941,226 @@ SecureTransferApp.prototype.createNewRoom = async function() {
 
 
 
+
+
+
+
+
+
+// Secondary actions menu to keep header clean
+SecureTransferApp.prototype.setupMoreMenu = function() {
+    try {
+        const headerActions = document.querySelector('.header .header-content .header-actions');
+        if (!headerActions || document.getElementById('moreMenuBtn')) return;
+        const btn = document.createElement('button');
+        btn.id = 'moreMenuBtn';
+        btn.className = 'btn-icon';
+        btn.title = '更多';
+        btn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12,8A2,2 0 1,1 10,6A2,2 0 0,1 12,8M12,14A2,2 0 1,1 10,12A2,2 0 0,1 12,14M12,20A2,2 0 1,1 10,18A2,2 0 0,1 12,20Z"/></svg>';
+        const menu = document.createElement('div');
+        menu.className = 'more-menu';
+        menu.style.display = 'none';
+        menu.innerHTML = [
+            '<button type="button" class="more-item" data-action="refresh">刷新</button>',
+            '<button type="button" class="more-item" data-action="theme">切换主题</button>',
+            '<button type="button" class="more-item" data-action="clear">清空房间</button>'
+        ].join('');
+        const wrapper = document.createElement('div');
+        wrapper.className = 'more-menu-wrap';
+        wrapper.appendChild(btn);
+        wrapper.appendChild(menu);
+        headerActions.appendChild(wrapper);
+        const toggleMenu = (show) => { menu.style.display = show ? 'block' : 'none'; };
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleMenu(menu.style.display !== 'block');
+        });
+        document.addEventListener('click', () => toggleMenu(false));
+        menu.addEventListener('click', (e) => {
+            const t = e.target.closest('.more-item');
+            if (!t) return;
+            const act = t.dataset.action;
+            toggleMenu(false);
+            if (act === 'refresh') this.loadHistory(true);
+            if (act === 'theme') this.toggleTheme();
+            if (act === 'clear') this.clearRoom();
+        });
+    } catch (_) {}
+};
+
+// Optimistic append to history to avoid perceived delays
+SecureTransferApp.prototype.addLocalMessage = function(id, text, timestampSec) {
+    try {
+        const historyList = document.getElementById('historyList');
+        if (!historyList) return;
+        if (document.querySelector(`[data-id="${id}"]`)) return;
+        const container = document.createElement('div');
+        container.className = 'history-item message own';
+        container.setAttribute('data-id', id);
+        const timeStr = this.formatTime(typeof timestampSec === 'number' ? timestampSec : Math.floor(Date.now()/1000));
+        const safeHtml = this.linkifyText(text || '');
+        const encryptedNow = !!(this.currentEncryption && this.currentEncryption.enabled);
+        container.innerHTML = `
+            <div class="message-bubble">
+                <div class="bubble-content message-content">${safeHtml}</div>
+            </div>
+            <div class="message-meta">
+                <span class="message-time">${timeStr}</span>
+                <span class="message-encryption ${encryptedNow ? 'encrypted' : ''}">
+                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="${encryptedNow ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+                    </svg>
+                    ${encryptedNow ? '已加密' : '未加密'}
+                </span>
+            </div>
+        `;
+        historyList.appendChild(container);
+        this.scrollToBottom();
+    } catch (_) {}
+};
+// Copy text to clipboard with fallback
+SecureTransferApp.prototype.copyToClipboard = async function(text) {
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (_) {}
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+    } catch (_) {
+        return false;
+    }
+};
+// Floating toast for new incoming messages when not at bottom
+SecureTransferApp.prototype.ensureNewMsgToast = function() {
+    if (this._newMsgToast) return;
+    const el = document.createElement('div');
+    el.className = 'new-msg-toast';
+    el.style.display = 'none';
+    el.innerHTML = '<span class="dot"></span><span class="text">有新消息</span>';
+    el.addEventListener('click', () => {
+        try { this.scrollToBottom(); } catch (_) {}
+        this.hideNewMsgToast();
+    });
+    document.body.appendChild(el);
+    this._newMsgToast = el;
+};
+SecureTransferApp.prototype.showNewMsgToast = function(count) {
+    try {
+        this.ensureNewMsgToast();
+        const el = this._newMsgToast; if (!el) return;
+        const text = el.querySelector('.text');
+        if (text) text.textContent = (count && count > 1) ? (String(count) + " 条新消息") : "有新消息";
+    } catch (_) {}
+};
+SecureTransferApp.prototype.hideNewMsgToast = function() {
+    try { if (this._newMsgToast) this._newMsgToast.style.display = 'none'; } catch (_) {}
+};
+
+// Ensure helpers exist regardless of class method state
+SecureTransferApp.prototype.isNearBottom = function(el) {
+    if (!el) return true;
+    return (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);
+};
+
+SecureTransferApp.prototype.scrollToBottom = function() {
+    try {
+        const el = document.getElementById('historyList');
+        if (!el) return;
+        el.scrollTop = el.scrollHeight;
+    } catch (_) {}
+};
+
+// Override toast message setter to safe ASCII
+SecureTransferApp.prototype.showNewMsgToast = function(count) {
+    try {
+        this.ensureNewMsgToast();
+        const el = this._newMsgToast; if (!el) return;
+        const text = el.querySelector('.text');
+        if (text) text.textContent = (count && count > 1) ? (String(count) + ' new messages') : 'New message';
+        el.style.display = 'flex';
+    } catch (_) {}
+};
+
+
+
+
+
+
+
+// 客户端定时器管理
+SecureTransferApp.prototype.startClientsTickerTimer = function() {
+    // 清除现有定时器
+    if (this.clientsTickerTimer) {
+        clearInterval(this.clientsTickerTimer);
+        this.clientsTickerTimer = null;
+    }
+    
+    // 创建新的定时器
+    this.clientsTickerTimer = setInterval(() => {
+        try {
+            const nowSec = Math.floor(Date.now() / 1000) + (this.serverTimeDeltaSec || 0);
+            document.querySelectorAll('#clientsList .client-item').forEach(el => {
+                const joined = Number(el.getAttribute('data-joined') || 0);
+                if (!joined) return;
+                
+                let diff = Math.max(0, nowSec - joined);
+                
+                // 防止时间跳跃
+                if (diff > 86400) { // 超过24小时，可能是时间同步问题
+                    return; // 跳过这个更新
+                }
+                
+                const rel = diff < 60 ? `${diff}s` : 
+                           diff < 3600 ? `${Math.floor(diff / 60)}m` : 
+                           `${Math.floor(diff / 3600)}h${Math.floor((diff % 3600) / 60)}m`;
+                
+                const ago = el.querySelector('.ago');
+                if (ago) { 
+                    ago.textContent = `已在线 ${rel}`; 
+                }
+            });
+        } catch (err) {
+            console.warn('客户端时长更新失败:', err);
+        }
+    }, 15000); // 每15秒更新一次
+};
+
+// 停止客户端定时器
+SecureTransferApp.prototype.stopClientsTickerTimer = function() {
+    if (this.clientsTickerTimer) {
+        clearInterval(this.clientsTickerTimer);
+        this.clientsTickerTimer = null;
+    }
+};
+
+// 跟随系统外观开关
+SecureTransferApp.prototype.toggleFollowSystem = function() {
+    try {
+        const saved = localStorage.getItem('theme') || 'auto';
+        if (saved === 'auto') {
+            // 关闭自动：锁定当前实际外观
+            const eff = document.documentElement.getAttribute('data-theme') || 'light';
+            this.applyTheme(eff === 'dark' ? 'dark' : 'light');
+            const btn = document.getElementById('systemThemeBtn');
+            if (btn) btn.textContent = '跟随系统外观：未启用';
+        } else {
+            // 开启自动：跟随系统
+            this.applyTheme('auto');
+            const btn = document.getElementById('systemThemeBtn');
+            if (btn) btn.textContent = '跟随系统外观：已启用';
+        }
+    } catch (err) {
+        console.warn('切换系统主题失败:', err);
+    }
+};

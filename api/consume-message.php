@@ -12,38 +12,48 @@ if (!$input) {
 
 $room = $input['room'] ?? '';
 $id = intval($input['id'] ?? 0);
+$actorId = sanitizeClientId($input['client_id'] ?? '');
 
 validateRoom($room);
 if ($id <= 0) {
     respond(false, null, '无效的消息ID');
 }
+if (!$actorId) {
+    respond(false, null, '缺少或无效的client_id');
+}
 
-$data = loadRoomData($room);
+$result = withRoomLock($room, function ($data) use ($id, $actorId) {
+    if (!isKnownClient($data, $actorId)) {
+        return [$data, ['error' => '未登记的客户端不能消费消息']];
+    }
 
-$found = false;
-if (isset($data['messages']) && is_array($data['messages'])) {
-    foreach ($data['messages'] as $idx => $msg) {
-        if (isset($msg['id']) && intval($msg['id']) === $id) {
-            // 仅允许消费文本消息
-            if (!isset($msg['type']) || $msg['type'] !== 'message') {
-                respond(false, null, '只能消费文本消息');
+    $found = false;
+    if (isset($data['messages']) && is_array($data['messages'])) {
+        foreach ($data['messages'] as $idx => $msg) {
+            if (isset($msg['id']) && intval($msg['id']) === $id) {
+                if (!isset($msg['type']) || $msg['type'] !== 'message') {
+                    return [$data, ['error' => '只能消费文本消息']];
+                }
+                array_splice($data['messages'], $idx, 1);
+                $found = true;
+                break;
             }
-            // 从数组中移除该消息
-            array_splice($data['messages'], $idx, 1);
-            $found = true;
-            break;
         }
     }
+
+    if (!$found) {
+        return [$data, ['error' => '消息不存在或已被处理']];
+    }
+
+    return [$data, ['removed_id' => $id]];
+});
+
+if (!$result['success']) {
+    respond(false, null, $result['error'] ?? '保存失败');
+}
+if (isset($result['data']['error'])) {
+    respond(false, null, $result['data']['error']);
 }
 
-if (!$found) {
-    respond(false, null, '消息不存在或已被处理');
-}
-
-if (saveRoomData($room, $data)) {
-    respond(true, [ 'removed_id' => $id ]);
-} else {
-    respond(false, null, '保存失败');
-}
+respond(true, $result['data']);
 ?>
-

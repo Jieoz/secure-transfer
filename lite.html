@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>安全传输 Lite</title>
+<style>
+/* 纯静态样式, 无动画, 单列, 兼容老式 WebKit/NetFront */
+body { margin: 0; padding: 0; background: #f4f4f4; color: #222;
+  font-family: Arial, "Helvetica Neue", sans-serif; font-size: 16px; }
+.wrap { max-width: 680px; margin: 0 auto; padding: 8px; }
+h1 { font-size: 18px; margin: 8px 0; }
+.box { background: #fff; border: 1px solid #ccc; padding: 8px; margin-bottom: 10px; }
+.row { margin-bottom: 6px; }
+label { display: inline-block; min-width: 64px; }
+input[type=text], textarea { width: 100%; box-sizing: border-box;
+  border: 1px solid #aaa; padding: 6px; font-size: 16px; }
+textarea { height: 64px; }
+button { padding: 7px 14px; font-size: 16px; border: 1px solid #888;
+  background: #1565c0; color: #fff; cursor: pointer; }
+button.sec { background: #eee; color: #222; }
+#msgs { list-style: none; margin: 0; padding: 0; }
+#msgs li { border-bottom: 1px solid #eee; padding: 6px 2px; word-wrap: break-word; }
+#msgs .mine { color: #1565c0; }
+.meta { color: #888; font-size: 12px; }
+.hint { color: #888; font-size: 13px; }
+a.fl { color: #1565c0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>安全传输 Lite</h1>
+  <p class="hint">轻量兼容版（无加密，纯文本/文件互传）。现代浏览器请用<a class="fl" href="index.html">完整版</a>。</p>
+
+  <div class="box">
+    <div class="row"><label>房间号</label></div>
+    <div class="row"><input type="text" id="room" value=""></div>
+    <div class="row">
+      <button type="button" id="joinBtn">进入房间</button>
+      <button type="button" id="newBtn" class="sec">随机房间</button>
+    </div>
+    <div class="row hint" id="status">未进入房间</div>
+  </div>
+
+  <div class="box">
+    <div class="row"><strong>聊天记录</strong>
+      <button type="button" id="refreshBtn" class="sec" style="float:right;padding:3px 8px;">刷新</button>
+    </div>
+    <ul id="msgs"></ul>
+  </div>
+
+  <div class="box">
+    <div class="row"><textarea id="text" placeholder="输入消息..."></textarea></div>
+    <div class="row"><button type="button" id="sendBtn">发送</button></div>
+  </div>
+
+  <div class="box" id="fileBox">
+    <div class="row"><strong>文件传输</strong></div>
+    <div class="row"><input type="file" id="file"></div>
+    <div class="row"><button type="button" id="upBtn" class="sec">上传文件</button></div>
+    <div class="row hint" id="upStatus"></div>
+  </div>
+</div>
+
+<script type="text/javascript">
+/* 纯 ES5 + XMLHttpRequest, 不使用 fetch/Promise/箭头函数/const/let/模板字符串/class */
+(function () {
+  var API = 'api/';
+  var room = '';
+  var lastId = 0;
+  var timer = null;
+  var clientId = 'lite_' + (new Date().getTime()) + '_' + Math.floor(Math.random() * 100000);
+
+  function $(id) { return document.getElementById(id); }
+
+  function xhr(method, url, body, isJson, onok, onerr) {
+    var r = new XMLHttpRequest();
+    r.open(method, url, true);
+    if (isJson) { r.setRequestHeader('Content-Type', 'application/json'); }
+    r.onreadystatechange = function () {
+      if (r.readyState === 4) {
+        if (r.status >= 200 && r.status < 300) {
+          var data = null;
+          try { data = JSON.parse(r.responseText); } catch (e) { data = null; }
+          onok(data, r);
+        } else if (onerr) { onerr(r); }
+      }
+    };
+    r.send(body);
+    return r;
+  }
+
+  function setStatus(t) { $('status').innerHTML = t; }
+
+  function esc(s) {
+    s = '' + s;
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function fmtTime(ts) {
+    var d = new Date(ts * 1000);
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function renderItem(it) {
+    var li = document.createElement('li');
+    if (it.type === 'file') {
+      var info = it.content;
+      try { if (typeof info === 'string') { info = JSON.parse(info); } } catch (e) {}
+      var name = (info && info.name) ? info.name : 'file';
+      var fid = (info && info.fileId) ? info.fileId : '';
+      var html = '<span class="meta">[' + fmtTime(it.timestamp) + '] 文件:</span> ';
+      if (fid) {
+        html += '<a class="fl" href="' + API + 'download.php?room=' + encodeURIComponent(room) +
+                '&fileId=' + encodeURIComponent(fid) + '">' + esc(name) + '</a>';
+      } else { html += esc(name); }
+      li.innerHTML = html;
+    } else {
+      var c = it.content;
+      var txt = (c && typeof c === 'object') ? c.data : c;
+      // lite 版只读明文; 若是加密消息则提示无法显示
+      if (c && c.encrypted) { txt = '[加密消息，请用完整版查看]'; }
+      li.innerHTML = '<span class="meta">[' + fmtTime(it.timestamp) + ']</span> ' + esc(txt);
+    }
+    return li;
+  }
+
+  function poll() {
+    if (!room) { return; }
+    xhr('GET', API + 'get-history.php?room=' + encodeURIComponent(room) +
+        '&after=' + lastId + '&client_id=' + encodeURIComponent(clientId), null, false,
+      function (data) {
+        if (!data || !data.success || !data.data) { return; }
+        var hist = data.data.history || [];
+        var ul = $('msgs');
+        for (var i = 0; i < hist.length; i++) {
+          ul.appendChild(renderItem(hist[i]));
+          if (hist[i].id > lastId) { lastId = hist[i].id; }
+        }
+        if (hist.length > 0) {
+          window.scrollTo(0, document.body.scrollHeight);
+        }
+      });
+  }
+
+  function startPoll() {
+    if (timer) { clearInterval(timer); }
+    poll();
+    timer = setInterval(poll, 3000);
+  }
+
+  function join() {
+    var v = ('' + $('room').value).replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!v) { setStatus('请输入有效房间号'); return; }
+    room = v;
+    lastId = 0;
+    $('msgs').innerHTML = '';
+    setStatus('已进入房间: ' + esc(room));
+    // 注册客户端心跳(可选, 失败不阻塞)
+    xhr('POST', API + 'client-ping.php', JSON.stringify({ room: room, client_id: clientId, name: 'lite' }),
+      true, function () {}, function () {});
+    startPoll();
+  }
+
+  function send() {
+    if (!room) { setStatus('请先进入房间'); return; }
+    var t = ('' + $('text').value);
+    if (!t.replace(/^\s+|\s+$/g, '')) { return; }
+    xhr('POST', API + 'send-message.php',
+      JSON.stringify({ room: room, message: { encrypted: false, data: t } }), true,
+      function (data) {
+        if (data && data.success) { $('text').value = ''; poll(); }
+        else { setStatus('发送失败: ' + (data && data.error ? data.error : '未知错误')); }
+      },
+      function () { setStatus('发送失败(网络错误)'); });
+  }
+
+  function upload() {
+    if (!room) { setStatus('请先进入房间'); return; }
+    if (typeof FormData === 'undefined') {
+      $('upStatus').innerHTML = '此浏览器不支持文件上传，仅可收发文本。';
+      return;
+    }
+    var f = $('file').files;
+    if (!f || !f.length) { $('upStatus').innerHTML = '请先选择文件'; return; }
+    var fd = new FormData();
+    fd.append('room', room);
+    fd.append('file', f[0]);
+    $('upStatus').innerHTML = '上传中...';
+    xhr('POST', API + 'upload.php', fd, false,
+      function (data) {
+        if (data && data.success) { $('upStatus').innerHTML = '上传成功'; $('file').value = ''; poll(); }
+        else { $('upStatus').innerHTML = '上传失败: ' + (data && data.error ? data.error : ''); }
+      },
+      function () { $('upStatus').innerHTML = '上传失败(网络错误)'; });
+  }
+
+  function randomRoom() {
+    $('room').value = 't' + Math.floor(Math.random() * 1000000);
+  }
+
+  // 从 URL ?room= 读取
+  function initRoomFromUrl() {
+    var m = ('' + window.location.search).match(/[?&]room=([a-zA-Z0-9_-]+)/);
+    if (m) { $('room').value = m[1]; }
+    else { randomRoom(); }
+  }
+
+  // 无 FormData 时禁用上传 UI
+  function degradeIfNeeded() {
+    if (typeof FormData === 'undefined') {
+      $('upBtn').disabled = true;
+      $('upStatus').innerHTML = '当前浏览器不支持文件上传，文本收发可用。';
+    }
+  }
+
+  $('joinBtn').onclick = join;
+  $('newBtn').onclick = function () { randomRoom(); join(); };
+  $('sendBtn').onclick = send;
+  $('refreshBtn').onclick = poll;
+  $('upBtn').onclick = upload;
+
+  initRoomFromUrl();
+  degradeIfNeeded();
+})();
+</script>
+</body>
+</html>

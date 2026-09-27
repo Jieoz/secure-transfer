@@ -1,0 +1,7 @@
+rooms/*.json
+rooms/*.lock
+uploads/*
+!rooms/.gitkeep
+!uploads/.gitkeep
+debug.log
+*.log

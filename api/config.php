@@ -15,11 +15,15 @@ if (in_array($origin, $allowedOrigins) ||
     (isset($_SERVER['HTTP_HOST']) && $_SERVER['HTTP_HOST'] === parse_url($origin, PHP_URL_HOST))) {
     header('Access-Control-Allow-Origin: ' . $origin);
 } else {
-    header('Access-Control-Allow-Origin: *'); // 开发环境临时允许
+    // 未带 Origin 的同源请求不反射；跨站也不再回退到 *。
+    header('Access-Control-Allow-Origin: null');
 }
 
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type');
+// Improve CORS for cross-device/browser compatibility
+header('Access-Control-Allow-Headers: Content-Type, X-Requested-With, Authorization');
+header('Access-Control-Max-Age: 600');
+header('Access-Control-Expose-Headers: Content-Disposition');
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 
@@ -51,6 +55,113 @@ function respond($success, $data = null, $error = null) {
         'error' => $error
     ]);
     exit();
+}
+
+function buildEncryptionState($enabled = true, $updatedBy = null) {
+    $state = [
+        'enabled' => false,
+        'key' => null,
+        'updated_at' => null,
+        'updated_by' => null
+    ];
+
+    if (!$enabled) {
+        return $state;
+    }
+
+    try {
+        $state['key'] = base64_encode(random_bytes(32));
+    } catch (Exception $e) {
+        return $state;
+    }
+
+    $state['enabled'] = true;
+    $state['updated_at'] = time();
+    $state['updated_by'] = $updatedBy ?: 'system';
+
+    return $state;
+}
+
+
+
+function sanitizeClientId($clientId) {
+    $clientId = is_string($clientId) ? trim($clientId) : '';
+    if ($clientId === '' || !preg_match('/^[A-Za-z0-9_-]{8,80}$/', $clientId)) {
+        return '';
+    }
+    return $clientId;
+}
+
+function isKnownClient($roomData, $clientId) {
+    $clientId = sanitizeClientId($clientId);
+    return $clientId !== '' && isset($roomData['clients']) && is_array($roomData['clients']) && isset($roomData['clients'][$clientId]);
+}
+
+function getClientPublicRecord($client, $includeSensitive = false) {
+    $client = is_array($client) ? $client : [];
+    $ua = isset($client['ua']) ? (string)$client['ua'] : '';
+    $record = [
+        'id' => isset($client['id']) ? (string)$client['id'] : '',
+        'ua' => $ua !== '' ? substr($ua, 0, 120) : '',
+        'device' => $ua !== '' ? substr($ua, 0, 80) : 'Unknown device',
+        'joined_at' => isset($client['joined_at']) ? (int)$client['joined_at'] : 0,
+        'last_seen' => isset($client['last_seen']) ? (int)$client['last_seen'] : 0,
+        'baseline_id' => isset($client['baseline_id']) ? (int)$client['baseline_id'] : 0
+    ];
+    if ($includeSensitive) {
+        $record['ip'] = isset($client['ip']) ? (string)$client['ip'] : '';
+    }
+    return $record;
+}
+
+function getPublicClients($clients, $includeSensitive = false) {
+    if (!is_array($clients)) {
+        return [];
+    }
+    $out = [];
+    foreach ($clients as $client) {
+        $out[] = getClientPublicRecord($client, $includeSensitive);
+    }
+    return $out;
+}
+
+function getPublicHistoryRecord($item, $includeSensitive = false) {
+    $item = is_array($item) ? $item : [];
+    if (!$includeSensitive && isset($item['ip'])) {
+        unset($item['ip']);
+    }
+    return $item;
+}
+
+function getPublicHistory($history, $includeSensitive = false) {
+    if (!is_array($history)) {
+        return [];
+    }
+    $out = [];
+    foreach ($history as $item) {
+        $out[] = getPublicHistoryRecord($item, $includeSensitive);
+    }
+    return $out;
+}
+
+function isAllowedUploadMime($mimeType, $allowedTypes) {
+    $mimeType = strtolower(trim((string)$mimeType));
+    if ($mimeType === '') {
+        return true;
+    }
+    return in_array($mimeType, $allowedTypes, true);
+}
+
+function safeStoredExtension($name) {
+    $ext = strtolower(pathinfo((string)$name, PATHINFO_EXTENSION));
+    if ($ext === '' || !preg_match('/^[a-z0-9]{1,8}$/', $ext)) {
+        return '';
+    }
+    $blocked = ['exe', 'bat', 'com', 'cmd', 'scr', 'pif', 'vbs', 'js', 'jar', 'php', 'asp', 'jsp', 'html', 'htm', 'svg', 'xhtml'];
+    if (in_array($ext, $blocked, true)) {
+        return '';
+    }
+    return $ext;
 }
 
 function return_bytes($val) {
@@ -93,17 +204,20 @@ function getRoomFile($room) {
 
 function loadRoomData($room) {
     $file = getRoomFile($room);
+    $encryptionDefaults = [
+        'enabled' => false,
+        'key' => null,
+        'updated_at' => null,
+        'updated_by' => null
+    ];
+    $defaultEncryption = buildEncryptionState(true, 'system');
     $defaults = [
         'messages' => [],
         'files' => [],
         'created' => time(),
+        'last_access' => time(),
         'clients' => [],
-        'encryption' => [
-            'enabled' => false,
-            'key' => null,
-            'updated_at' => null,
-            'updated_by' => null
-        ],
+        'encryption' => $defaultEncryption,
         'kicked' => []
     ];
 
@@ -132,12 +246,18 @@ function loadRoomData($room) {
     }
 
     if (!isset($data['encryption']) || !is_array($data['encryption'])) {
-        $data['encryption'] = $defaults['encryption'];
+        $data['encryption'] = $defaultEncryption;
     } else {
-        $data['encryption'] = array_merge($defaults['encryption'], $data['encryption']);
+        $data['encryption'] = array_merge($encryptionDefaults, $data['encryption']);
         $data['encryption']['enabled'] = !empty($data['encryption']['enabled']);
-        if (!$data['encryption']['enabled']) {
+        if ($data['encryption']['enabled']) {
+            if (empty($data['encryption']['key'])) {
+                $data['encryption'] = buildEncryptionState(true, $data['encryption']['updated_by'] ?? 'system');
+            }
+        } else {
             $data['encryption']['key'] = null;
+            $data['encryption']['updated_at'] = null;
+            $data['encryption']['updated_by'] = null;
         }
     }
 
@@ -146,7 +266,70 @@ function loadRoomData($room) {
 
 function saveRoomData($room, $data) {
     $file = getRoomFile($room);
-    return file_put_contents($file, json_encode($data, JSON_UNESCAPED_UNICODE));
+    // Add LOCK_EX to reduce concurrent write corruption
+    return file_put_contents($file, json_encode($data, JSON_UNESCAPED_UNICODE), LOCK_EX);
+}
+
+function withRoomLock($room, $callback) {
+    $file = getRoomFile($room);
+    $lockFile = $file . '.lock';
+    $lockHandle = fopen($lockFile, 'c');
+    if (!$lockHandle) {
+        return ['success' => false, 'error' => '无法创建房间锁'];
+    }
+
+    try {
+        if (!flock($lockHandle, LOCK_EX)) {
+            fclose($lockHandle);
+            return ['success' => false, 'error' => '无法锁定房间数据'];
+        }
+
+        $roomData = loadRoomData($room);
+        $callbackResult = $callback($roomData);
+        if (!is_array($callbackResult) || count($callbackResult) < 2) {
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+            return ['success' => false, 'error' => '房间更新回调返回无效'];
+        }
+
+        $newRoomData = $callbackResult[0];
+        $responseData = $callbackResult[1];
+        if (saveRoomData($room, $newRoomData) === false) {
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+            return ['success' => false, 'error' => '保存房间数据失败'];
+        }
+
+        flock($lockHandle, LOCK_UN);
+        fclose($lockHandle);
+        return ['success' => true, 'data' => $responseData];
+    } catch (Exception $e) {
+        @flock($lockHandle, LOCK_UN);
+        @fclose($lockHandle);
+        return ['success' => false, 'error' => $e->getMessage()];
+    }
+}
+
+// Compute the next global item ID across messages and files (prevents collisions)
+function nextItemId($data) {
+    $maxId = 0;
+    if (isset($data['messages']) && is_array($data['messages'])) {
+        foreach ($data['messages'] as $m) {
+            if (isset($m['id'])) {
+                $id = (int)$m['id'];
+                if ($id > $maxId) $maxId = $id;
+            }
+        }
+    }
+    if (isset($data['files']) && is_array($data['files'])) {
+        foreach ($data['files'] as $f) {
+            if (isset($f['id'])) {
+                $id = (int)$f['id'];
+                if ($id > $maxId) $maxId = $id;
+            }
+        }
+    }
+    return $maxId + 1;
 }
 
 function formatFileSize($bytes) {

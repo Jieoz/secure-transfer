@@ -25,9 +25,14 @@ if ($clientId && isset($roomData['clients']) && isset($roomData['clients'][$clie
 
 $effectiveAfter = max($after, $clientBaseline);
 
-// 更新最后访问时间
-$roomData['last_access'] = time();
-saveRoomData($room, $roomData);
+// 更新最后访问时间。失败不阻断读取，避免锁竞争把轮询打挂。
+$touch = withRoomLock($room, function ($locked) {
+    $locked['last_access'] = time();
+    return [$locked, true];
+});
+if (!$touch['success']) {
+    error_log('history touch failed for room ' . $room);
+}
 
 // 合并消息和文件，按时间排序
 $history = [];
@@ -63,19 +68,14 @@ foreach ($roomData['files'] as $file) {
     }
 }
 
-// 构建响应数据
+// 构建响应数据：默认不向普通客户端暴露 IP 等服务端排障字段
 $responseData = [
-    'history' => $history,
+    'history' => getPublicHistory($history),
     'messageCount' => $messageCount,
     'fileCount' => $fileCount,
     'totalSize' => $totalSize,
     'baseline_id' => $clientBaseline,
-    'encryption' => $roomData['encryption'] ?? [
-        'enabled' => false,
-        'key' => null,
-        'updated_at' => null,
-        'updated_by' => null
-    ]
+    'encryption' => $roomData['encryption']
 ];
 
 // 如果请求清空检查，返回房间信息

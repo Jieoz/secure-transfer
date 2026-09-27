@@ -6,54 +6,68 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 
 $input = json_decode(file_get_contents('php://input'), true);
-
 if (!$input) {
     respond(false, null, '无效的JSON数据');
 }
 
 $room = $input['room'] ?? '';
+$actorId = sanitizeClientId($input['client_id'] ?? '');
 validateRoom($room);
+if (!$actorId) {
+    respond(false, null, '缺少或无效的client_id');
+}
 
-// 加载房间数据
-$roomData = loadRoomData($room);
+$result = withRoomLock($room, function ($roomData) use ($actorId) {
+    if (!isKnownClient($roomData, $actorId)) {
+        return [$roomData, ['error' => '未登记的客户端不能清空房间']];
+    }
 
-// 删除所有关联的文件
-foreach ($roomData['files'] as $fileRecord) {
-    $fileInfo = json_decode($fileRecord['content'], true);
-    if ($fileInfo && isset($fileInfo['filename'])) {
-        $filePath = UPLOADS_DIR . '/' . $fileInfo['filename'];
-        if (file_exists($filePath)) {
-            unlink($filePath);
+    $paths = [];
+    foreach ($roomData['files'] as $fileRecord) {
+        $fileInfo = json_decode($fileRecord['content'], true);
+        if ($fileInfo && isset($fileInfo['filename'])) {
+            $name = basename((string)$fileInfo['filename']);
+            if ($name !== '' && $name !== '.' && $name !== '..') {
+                $paths[] = UPLOADS_DIR . '/' . $name;
+            }
         }
+    }
+
+    $clearTime = time();
+    $cleared = [
+        'messages' => [],
+        'files' => [],
+        'created' => $roomData['created'] ?? $clearTime,
+        'last_access' => $clearTime,
+        'last_clear' => $clearTime,
+        'clear_id' => uniqid('', true),
+        'clients' => $roomData['clients'],
+        'encryption' => buildEncryptionState(true, $actorId),
+        'kicked' => isset($roomData['kicked']) && is_array($roomData['kicked']) ? $roomData['kicked'] : []
+    ];
+
+    return [$cleared, [
+        'message' => '房间已清空',
+        'clear_time' => $clearTime,
+        'clear_id' => $cleared['clear_id'],
+        '_unlink' => $paths
+    ]];
+});
+
+if (!$result['success']) {
+    respond(false, null, $result['error'] ?? '清空失败');
+}
+if (isset($result['data']['error'])) {
+    respond(false, null, $result['data']['error']);
+}
+
+$paths = $result['data']['_unlink'] ?? [];
+unset($result['data']['_unlink']);
+foreach ($paths as $filePath) {
+    if (is_file($filePath)) {
+        @unlink($filePath);
     }
 }
 
-// 不完全删除房间文件，而是创建一个清空标记
-$clearTime = time();
-$roomData = [
-    'messages' => [],
-    'files' => [],
-    'created' => $roomData['created'] ?? $clearTime,
-    'last_clear' => $clearTime,  // 记录清空时间戳
-    'clear_id' => uniqid(),      // 清空ID用于客户端检测
-    'clients' => [],
-    'encryption' => [
-        'enabled' => false,
-        'key' => null,
-        'updated_at' => null,
-        'updated_by' => null
-    ],
-    'kicked' => []
-];
-
-// 保存更新后的房间数据
-if (saveRoomData($room, $roomData)) {
-    respond(true, [
-        'message' => '房间已清空',
-        'clear_time' => $clearTime,
-        'clear_id' => $roomData['clear_id']
-    ]);
-} else {
-    respond(false, null, '清空失败');
-}
+respond(true, $result['data']);
 ?>

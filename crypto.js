@@ -184,8 +184,8 @@ class E2EEncryption {
             const decoder = new TextDecoder();
             return decoder.decode(decryptedData);
         } catch (error) {
-            console.error('Decryption failed:', error);
-            return '[解密失败]';
+            console.warn('Decryption failed:', error);
+            return '【解密失败】';
         }
     }
 
@@ -375,7 +375,7 @@ class E2EEncryption {
 
         return {
             enabled: true,
-            reason: '端到端加密已启用',
+            reason: '房间加密已启用',
             icon: 'lock'
         };
     }

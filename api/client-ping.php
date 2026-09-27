@@ -38,7 +38,7 @@ if ($method === 'OPTIONS') {
 if ($method === 'POST') {
     $input = json_decode(file_get_contents('php://input'), true);
     if (!$input) {
-        respond(false, null, '��Ч��JSON');
+        respond(false, null, '无效的JSON');
     }
 
     $room = $input['room'] ?? '';
@@ -46,8 +46,9 @@ if ($method === 'POST') {
     $ua = substr($input['ua'] ?? '', 0, 255);
 
     validateRoom($room);
+    $clientId = sanitizeClientId($clientId);
     if (!$clientId) {
-        respond(false, null, 'ȱ��client_id');
+        respond(false, null, '缺少或无效的client_id');
     }
 
     $roomData = loadRoomData($room);
@@ -111,34 +112,24 @@ if ($method === 'POST') {
     saveRoomData($room, $roomData);
 
     respond(true, [
-        'clients' => array_values($roomData['clients']),
-        'client' => $roomData['clients'][$clientId],
+        'clients' => getPublicClients($roomData['clients']),
+        'client' => getClientPublicRecord($roomData['clients'][$clientId]),
         'latest_message_id' => get_latest_item_id($roomData),
-        'encryption' => $roomData['encryption'] ?? [
-            'enabled' => false,
-            'key' => null,
-            'updated_at' => null,
-            'updated_by' => null
-        ]
+        'encryption' => $roomData['encryption']
     ]);
 } elseif ($method === 'GET') {
     $room = $_GET['room'] ?? '';
     validateRoom($room);
 
     $roomData = loadRoomData($room);
-    $clients = isset($roomData['clients']) && is_array($roomData['clients']) ? array_values($roomData['clients']) : [];
+    $clients = isset($roomData['clients']) && is_array($roomData['clients']) ? $roomData['clients'] : [];
 
     respond(true, [
-        'clients' => $clients,
+        'clients' => getPublicClients($clients),
         'latest_message_id' => get_latest_item_id($roomData),
-        'encryption' => $roomData['encryption'] ?? [
-            'enabled' => false,
-            'key' => null,
-            'updated_at' => null,
-            'updated_by' => null
-        ]
+        'encryption' => $roomData['encryption']
     ]);
 } else {
-    respond(false, null, '��֧��GET/POST');
+    respond(false, null, '只支持GET/POST');
 }
 ?>

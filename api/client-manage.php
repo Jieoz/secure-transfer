@@ -2,52 +2,60 @@
 require_once 'config.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    respond(false, null, 'ֻ֧��POST����');
+    respond(false, null, '只支持POST请求');
 }
 
 $input = json_decode(file_get_contents('php://input'), true);
 if (!$input) {
-    respond(false, null, '��Ч��JSON');
+    respond(false, null, '无效的JSON');
 }
 
 $room = $input['room'] ?? '';
 $action = strtolower($input['action'] ?? '');
-$targetId = $input['target_id'] ?? '';
-$actorId = $input['client_id'] ?? '';
+$targetId = sanitizeClientId($input['target_id'] ?? '');
+$actorId = sanitizeClientId($input['client_id'] ?? '');
 
 validateRoom($room);
 
-$roomData = loadRoomData($room);
-if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
-    $roomData['clients'] = [];
-}
-if (!isset($roomData['kicked']) || !is_array($roomData['kicked'])) {
-    $roomData['kicked'] = [];
-}
+$result = withRoomLock($room, function($roomData) use ($action, $targetId, $actorId) {
+    if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
+        $roomData['clients'] = [];
+    }
+    if (!isset($roomData['kicked']) || !is_array($roomData['kicked'])) {
+        $roomData['kicked'] = [];
+    }
 
-$now = time();
-
-if ($action === 'kick') {
+    if ($action !== 'kick') {
+        return [$roomData, ['error' => '不支持的操作']];
+    }
     if (!$targetId) {
-        respond(false, null, 'ȱ��target_id');
+        return [$roomData, ['error' => '缺少或无效的target_id']];
+    }
+    if (!$actorId || !isKnownClient($roomData, $actorId)) {
+        return [$roomData, ['error' => '未登记的客户端不能管理房间设备']];
+    }
+    if ($actorId === $targetId) {
+        return [$roomData, ['error' => '不能断开当前设备本身']];
     }
 
     if (isset($roomData['clients'][$targetId])) {
         unset($roomData['clients'][$targetId]);
     }
+    $roomData['kicked'][$targetId] = time();
 
-    $roomData['kicked'][$targetId] = $now;
-
-    if (!saveRoomData($room, $roomData)) {
-        respond(false, null, '�����޷��Ͽ��豸');
-    }
-
-    respond(true, [
-        'clients' => array_values($roomData['clients']),
+    return [$roomData, [
+        'clients' => getPublicClients($roomData['clients']),
         'kicked' => array_keys($roomData['kicked']),
         'actor' => $actorId
-    ]);
+    ]];
+});
+
+if (!$result['success']) {
+    respond(false, null, $result['error'] ?? '无法管理设备');
+}
+if (isset($result['data']['error'])) {
+    respond(false, null, $result['data']['error']);
 }
 
-respond(false, null, '��֧�ֵĲ���');
+respond(true, $result['data']);
 ?>

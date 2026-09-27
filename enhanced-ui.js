@@ -1,11 +1,14 @@
 // 主题管理器 - 增强版
 class ThemeManager {
     constructor() {
-        this.theme = this.getStoredTheme() || this.getSystemTheme();
+        const attrTheme = document.documentElement.getAttribute('data-theme');
+        const stored = this.getStoredTheme();
+        this.theme = attrTheme || (stored === 'auto' ? this.getSystemTheme() : (stored || this.getSystemTheme()));
         this.init();
     }
 
     getSystemTheme() {
+        if (!window.matchMedia) return 'light';
         return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     }
 
@@ -101,12 +104,20 @@ class ThemeManager {
         // 应用初始主题
         this.setTheme(this.theme);
 
-        // 监听系统主题变化
-        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
-            if (!this.getStoredTheme()) {
-                this.setTheme(e.matches ? 'dark' : 'light');
+        // 监听系统主题变化；兼容旧 Safari / 旧移动浏览器的 addListener API
+        if (window.matchMedia) {
+            const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+            const onThemeChange = (e) => {
+                if (!this.getStoredTheme()) {
+                    this.setTheme(e.matches ? 'dark' : 'light');
+                }
+            };
+            if (mediaQuery.addEventListener) {
+                mediaQuery.addEventListener('change', onThemeChange);
+            } else if (mediaQuery.addListener) {
+                mediaQuery.addListener(onThemeChange);
             }
-        });
+        }
 
         // 绑定主题切换按钮
         const themeToggle = document.getElementById('themeToggle');
@@ -333,10 +344,7 @@ class AnimationManager {
                 50% { transform: translateY(-10px); }
             }
 
-            @keyframes glow {
-                0%, 100% { box-shadow: 0 0 5px rgba(59, 130, 246, 0.5); }
-                50% { box-shadow: 0 0 20px rgba(59, 130, 246, 0.8); }
-            }
+            /* 已移除glow动画效果 */
 
             @keyframes slideInBounce {
                 0% {
@@ -426,20 +434,7 @@ class AnimationManager {
                 50% { transform: scale(1.05); }
             }
 
-            .pulse-glow {
-                animation: pulseGlow 2s ease-in-out infinite;
-            }
-
-            @keyframes pulseGlow {
-                0%, 100% {
-                    box-shadow: 0 0 5px rgba(59, 130, 246, 0.3);
-                    transform: scale(1);
-                }
-                50% {
-                    box-shadow: 0 0 25px rgba(59, 130, 246, 0.6);
-                    transform: scale(1.02);
-                }
-            }
+            /* 删除了pulse-glow动画效果 */
         `;
         document.head.appendChild(style);
 
@@ -493,26 +488,18 @@ class AnimationManager {
         // 为所有输入框添加聚焦动画
         document.addEventListener('focus', (e) => {
             if (e.target.matches('input, textarea')) {
-                e.target.style.transform = 'scale(1.02)';
                 e.target.style.transition = 'transform 0.2s ease';
             }
         }, true);
 
         document.addEventListener('blur', (e) => {
             if (e.target.matches('input, textarea')) {
-                e.target.style.transform = 'scale(1)';
+                // 移除缩放效果，保持原始大小
             }
         }, true);
 
-        // 为面板添加悬停发光效果
-        document.querySelectorAll('.panel').forEach(panel => {
-            panel.addEventListener('mouseenter', () => {
-                panel.classList.add('pulse-glow');
-            });
-            panel.addEventListener('mouseleave', () => {
-                panel.classList.remove('pulse-glow');
-            });
-        });
+        // 为面板添加基本悬停效果（已移除发光动画）
+        // 发光效果已被移除以改善用户体验
 
         // 为上传区域添加浮动效果
         const uploadArea = document.getElementById('uploadArea');
@@ -727,7 +714,13 @@ class ClipboardManager {
                 if (text) {
                     const messageInput = document.getElementById('messageInput');
                     if (messageInput) {
-                        messageInput.value = text;
+                        // 智能插入：在光标位置插入文本，而不是替换整个内容
+                        const start = messageInput.selectionStart || 0;
+                        const end = messageInput.selectionEnd || 0;
+                        const currentValue = messageInput.value || '';
+                        
+                        messageInput.value = currentValue.substring(0, start) + text + currentValue.substring(end);
+                        messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
                         messageInput.focus();
                     }
                 }
@@ -748,16 +741,55 @@ class ClipboardManager {
 }
 
 // 初始化所有管理器
+function showInsecureContextBanner() {
+    if (window.isSecureContext) return;
+    if (document.getElementById('insecureContextBanner')) return;
+    const banner = document.createElement('div');
+    banner.id = 'insecureContextBanner';
+    banner.setAttribute('role', 'alert');
+    banner.textContent = '当前不是 HTTPS，加密和语音不可用。请用 https 打开这个房间。';
+    banner.style.cssText = 'margin:0;padding:10px 14px;background:#7a2e12;color:#fff;font-size:14px;text-align:center;border-radius:14px;';
+    const app = document.getElementById('app');
+    if (app) app.insertBefore(banner, app.firstChild);
+    else document.body.insertBefore(banner, document.body.firstChild);
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     // 全局实例
-    window.themeManager = new ThemeManager();
+    // 避免与 app.js 主题逻辑冲突：不在此处初始化 ThemeManager
+    // window.themeManager = new ThemeManager();
     window.animationManager = new AnimationManager();
     window.performanceMonitor = new PerformanceMonitor();
     window.keyboardManager = new KeyboardManager();
     window.clipboardManager = new ClipboardManager();
 
+    if (!window.isSecureContext) showInsecureContextBanner();
+
     // 添加页面加载完成的淡入动画
     document.body.classList.add('fade-in');
+
+    // 更多菜单控制
+    const moreMenuBtn = document.getElementById('moreMenuBtn');
+    const moreMenu = document.getElementById('moreMenu');
+
+    if (moreMenuBtn && moreMenu) {
+        moreMenuBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            moreMenu.style.display = moreMenu.style.display === 'none' ? 'block' : 'none';
+        });
+
+        // 点击菜单外部关闭
+        document.addEventListener('click', (e) => {
+            if (!moreMenu.contains(e.target) && e.target !== moreMenuBtn) {
+                moreMenu.style.display = 'none';
+            }
+        });
+
+        // 点击菜单项后关闭
+        moreMenu.addEventListener('click', () => {
+            moreMenu.style.display = 'none';
+        });
+    }
 
     console.log('🎨 现代化界面增强功能已加载');
 });

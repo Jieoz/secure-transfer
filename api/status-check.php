@@ -1,48 +1,31 @@
 <?php
-// 简单的API服务器状态检查工具
-header('Content-Type: application/json; charset=utf-8');
-header('Access-Control-Allow-Origin: *');
+require_once 'config.php';
 
-// 检查所需的API文件
-$apiFiles = [
-    'server-info.php',
+header('Content-Type: application/json; charset=utf-8');
+
+$required = [
+    'config.php',
     'get-history.php',
     'send-message.php',
     'upload.php',
     'download.php',
-    'clear-room.php',
-    'config.php'
+    'clear-room.php'
 ];
 
-$status = [];
-$missingFiles = [];
-
-foreach ($apiFiles as $file) {
-    $fullPath = __DIR__ . '/' . $file;
-    if (file_exists($fullPath)) {
-        $status[$file] = 'exists';
-    } else {
-        $status[$file] = 'missing';
-        $missingFiles[] = $file;
+$missing = [];
+foreach ($required as $file) {
+    if (!is_file(__DIR__ . '/' . $file)) {
+        $missing[] = $file;
     }
 }
 
-// 检查目录权限
-$directories = [
-    '../rooms' => is_dir(__DIR__ . '/../rooms') && is_writable(__DIR__ . '/../rooms'),
-    '../uploads' => is_dir(__DIR__ . '/../uploads') && is_writable(__DIR__ . '/../uploads')
-];
+$roomsOk = is_dir(ROOMS_DIR) && is_writable(ROOMS_DIR);
+$uploadsOk = is_dir(UPLOADS_DIR) && is_writable(UPLOADS_DIR);
 
 echo json_encode([
-    'success' => true,
-    'api_files' => $status,
-    'missing_files' => $missingFiles,
-    'directories' => $directories,
-    'current_dir' => __DIR__,
-    'server_info' => [
-        'php_version' => phpversion(),
-        'server_software' => $_SERVER['SERVER_SOFTWARE'] ?? 'unknown',
-        'document_root' => $_SERVER['DOCUMENT_ROOT'] ?? 'unknown'
-    ]
-], JSON_PRETTY_PRINT);
+    'success' => empty($missing) && $roomsOk && $uploadsOk,
+    'missing_files' => $missing,
+    'rooms_writable' => $roomsOk,
+    'uploads_writable' => $uploadsOk
+], JSON_UNESCAPED_UNICODE);
 ?>
