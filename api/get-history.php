@@ -16,9 +16,10 @@ validateRoom($room);
 $touch = withRoomLock($room, function ($locked) {
     $locked['last_access'] = time();
     return [$locked, $locked];
-});
+}, 'missingRoom');
 if (!$touch['success']) {
-    respond(false, null, '读取房间历史失败');
+    http_response_code($touch['status'] ?? 500);
+    respond(false, null, ($touch['status'] ?? 500) === 404 ? 'ROOM_NOT_FOUND' : '读取房间历史失败');
 }
 $roomData = $touch['data'];
 

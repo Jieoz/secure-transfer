@@ -170,7 +170,10 @@ with tempfile.TemporaryDirectory(prefix='backend-', dir=WORK) as scratch:
         status, body, _ = request('room-info.php', query={'room': 'info01'})
         require(status == 200 and body.get('success') is True, str((status, body)))
         data = body['data']
-        require(set(data) == {'retention_seconds', 'last_activity', 'expires_at', 'now', 'cleanup_mode'}, str(data))
+        require(set(data) == {'retention_seconds', 'last_activity', 'expires_at', 'now', 'cleanup_mode',
+                              'exists', 'mode', 'envelopeVersion', 'room_instance'}, str(data))
+        require(data['exists'] is True and data['mode'] == 'legacy' and
+                data['envelopeVersion'] is None and data['room_instance'] is None, str(data))
         require(data['retention_seconds'] == 3600 and data['last_activity'] == last and data['expires_at'] == last + 3600 and data['cleanup_mode'] == 'lazy', str(data))
         require((WEB / 'rooms/info01.json').read_bytes() == before, 'room-info renewed activity')
 

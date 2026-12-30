@@ -38,6 +38,9 @@ $identity = requestIdentity($input);
 $fingerprint = requestFingerprint($message);
 
 $result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint) {
+    if (isset($message['envelopeVersion']) && !isE2EERoom($roomData)) {
+        throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
+    }
     if (isE2EERoom($roomData)) {
         foreach ($message as $field => $value) if (!in_array($field, ['encrypted', 'envelopeVersion', 'iv', 'data'], true)) throw new RuntimeException('无效的加密消息字段', 400);
         if (($message['encrypted'] ?? null) !== true) throw new RuntimeException('E2EE_REQUIRED', 400);
@@ -66,7 +69,7 @@ $result = withRoomLock($room, function($roomData) use ($message, $identity, $fin
 
     $response = recordRequestReceipt($roomData, $identity, 'message', ['id' => $messageRecord['id']], $fingerprint);
     return [$roomData, $response];
-});
+}, isset($message['envelopeVersion']) ? 'missingRoom' : null);
 
 if (!$result['success']) {
     http_response_code($result['status'] ?? 500);

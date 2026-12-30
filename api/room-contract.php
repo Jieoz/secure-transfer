@@ -2,6 +2,7 @@
 // Shared business schema; never processes client secrets or file contents.
 if (isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) { http_response_code(404); exit(); }
 function roomMode($data) { return $data['mode'] ?? 'legacy'; }
+function missingRoom() { throw new RuntimeException('ROOM_NOT_FOUND', 404); }
 function isE2EERoom($data) { return roomMode($data) === 'e2ee-v1'; }
 function publicEncryptionState($data) {
     return isE2EERoom($data) ? ['mode' => 'e2ee-v1', 'enabled' => true, 'envelopeVersion' => 1] : $data['encryption'];
@@ -23,11 +24,12 @@ function registerRoomClient(&$data, $clientId, $ua) {
     $now = time();
     foreach ($data['kicked'] as $id => $at) if ($now - (int)$at > 3600) unset($data['kicked'][$id]);
     if (isset($data['kicked'][$clientId])) throw new RuntimeException('FORCE_DISCONNECT', 403);
-    $client = $data['clients'][$clientId] ?? [];
+    $existing = isset($data['clients'][$clientId]) && is_array($data['clients'][$clientId]);
+    $client = $existing ? $data['clients'][$clientId] : [];
     $client = array_merge($client, ['id' => $clientId, 'ua' => substr($ua, 0, 255),
         'ip' => $_SERVER['REMOTE_ADDR'] ?? '', 'last_seen' => $now]);
     if (!isset($client['joined_at'])) $client['joined_at'] = $now;
-    if (!isset($client['baseline_id'])) $client['baseline_id'] = latestRoomItem($data);
+    $client['baseline_id'] = $existing ? max(0, (int)($client['baseline_id'] ?? 0)) : latestRoomItem($data);
     $data['clients'][$clientId] = $client;
     foreach ($data['clients'] as $id => $entry) if ($now - (int)($entry['last_seen'] ?? $now) > 300) unset($data['clients'][$id]);
 }

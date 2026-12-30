@@ -202,6 +202,26 @@ class E2EEAPI(Fixture):
         self.assertEqual(result[0], 409)
         self.assertFalse(result[1]['success'])
 
+    def test_expired_e2ee_requests_do_not_create_legacy_rooms(self):
+        payload = dict(room='gonefixture', client_id='testclient01', mode='e2ee-v1', envelopeVersion=1)
+        with self.subTest('history'):
+            self.assertEqual(self.request('get-history.php', query={'room':'gonehistory', 'client_id':'testclient01'})[0], 404)
+            self.assertFalse(self.roompath('gonehistory').exists())
+        with self.subTest('existing legacy'):
+            before = self.roompath().read_bytes()
+            self.assertEqual(self.request('client-ping.php', dict(payload, room='testroom'))[0], 409)
+            self.assertEqual(before, self.roompath().read_bytes())
+        with self.subTest('heartbeat'):
+            self.assertEqual(self.request('client-ping.php', payload)[0], 404)
+            self.assertFalse(self.roompath('gonefixture').exists())
+        with self.subTest('message'):
+            message = dict(encrypted=True, envelopeVersion=1, data='opaque-client-message')
+            self.assertEqual(self.send(room='gonemessage', message=message)[0], 404)
+            self.assertFalse(self.roompath('gonemessage').exists())
+            before = self.roompath().read_bytes()
+            self.assertEqual(self.send(message=message)[0], 409)
+            self.assertEqual(before, self.roompath().read_bytes())
+
     def test_probe_legacy_missing_read_only(self):
         before = self.roompath().read_bytes()
         info = self.request('room-info.php', query={'room': 'testroom'})[1]['data']
