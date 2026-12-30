@@ -1195,8 +1195,8 @@ class SecureTransferApp {
         this.messageStatus('已发送（不代表对方已阅读或保存）');this._justSent=true;
         if(data && data.id) {
             if(!this._ownMessageIds)this._ownMessageIds=new Set();this._ownMessageIds.add(data.id);
-            // History is authoritative on refresh; never recreate removed records from a receipt.
-            if(record.draft !== undefined)this.addLocalMessage(data.id,record.draft.trim(),Math.floor(Date.now()/1000));
+            // A receipt can predate a clear already observed here. Only history may
+            // display messages, for initial POSTs as well as recovered/status receipts.
         }
         if(this.requestSync)this.requestSync(true);else this.loadHistory(true);
     }
