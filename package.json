@@ -5,6 +5,7 @@
     "test": "python3 scripts/test-all.py"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "playwright": "1.66.1"
   }
 }

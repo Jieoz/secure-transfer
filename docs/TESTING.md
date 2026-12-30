@@ -11,8 +11,9 @@ npx --no-install playwright install --with-deps chromium
 python3 scripts/test-all.py
 ```
 
-`npm test` runs that same Python entry point. The only direct npm dependency is
-Playwright 1.66.1 (Apache-2.0), pinned exactly, with integrity hashes in the lockfile.
+`npm test` runs that same Python entry point. Direct development dependencies are
+Playwright 1.66.1 and `@axe-core/playwright` 4.14.1, pinned exactly with integrity
+hashes in the lockfile. These provide browser automation and accessibility checks.
 No npm packages are needed for the backend or Python checks. `PHP_CMD` optionally
 selects another PHP executable. An existing compatible browser installation can be
 used with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`; `PLAYWRIGHT_MODULE` optionally selects an
@@ -28,6 +29,10 @@ with Node. Each command must exit zero. A required-file manifest also requires
 missing integration lanes produce exit **2**, not a successful skip. Available
 checks still run to expose real failures in partial checkouts. Test failure exits 1.
 There is no CI switch that bypasses a required lane.
+The shared runner explicitly enables the frontend browser/axe case. It uses the
+same project-local dependencies as the real-PHP browser suite, requires no Git
+history, and writes screenshots only to a disposable directory unless
+`CIPHEROOM_QA_SCREENSHOTS` selects an explicit output directory.
 
 Direct Node regression files other than `browser-core.cjs` must be standalone
 (they can start their own isolated fixture). The core browser receives

@@ -18,3 +18,8 @@ cipheroom-resumable-*/
 !.env.example
 *.log
 .DS_Store
+
+# Development-only dependencies and browser test reports
+/node_modules/
+/playwright-report/
+/test-results/

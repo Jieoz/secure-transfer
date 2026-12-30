@@ -32,7 +32,7 @@ def main():
     # New directly runnable Node regressions are picked up without changing this runner.
     for script in sorted((ROOT / 'tests').glob('*.cjs')):
         if script.name != 'browser-core.cjs':
-            run(['node', str(script)])
+            run(['node', str(script)], dict(os.environ, CIPHEROOM_BROWSER_QA='1'))
     if missing:
         print('FAIL: required test lanes are absent; integration is not green.', flush=True)
         return 2

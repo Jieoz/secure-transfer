@@ -73,7 +73,6 @@ HERMES_PID_TEST=1 python3 -m unittest discover -s tests -v
 PHP_CMD=/usr/bin/php7.0 HERMES_PID_TEST=1 python3 -m unittest discover -s tests -v
 ```
 
-Only the first command was run here (PHP 7.4.3). PHP 7.0 is not installed locally;
-the second command is for the parent's isolated target-runtime lane. Tests copy
+The second command selects a separate target PHP binary. Tests copy
 only `api/` and `bin/` to newly created disposable storage, bind loopback PHP
 servers, set private TMPDIR, and terminate/wait every server before cleanup.
