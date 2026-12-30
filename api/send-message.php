@@ -42,7 +42,11 @@ $result = withRoomLock($room, function($roomData) use ($message, $identity, $fin
         foreach ($message as $field => $value) if (!in_array($field, ['encrypted', 'envelopeVersion', 'iv', 'data'], true)) throw new RuntimeException('无效的加密消息字段', 400);
         if (($message['encrypted'] ?? null) !== true) throw new RuntimeException('E2EE_REQUIRED', 400);
         if (($message['envelopeVersion'] ?? null) !== 1) throw new RuntimeException('UNSUPPORTED_ENVELOPE_VERSION', 400);
-        foreach (['iv', 'data'] as $field) if (!isset($message[$field]) || !is_string($message[$field]) || $message[$field] === '' || strlen($message[$field]) > ($field === 'iv' ? 128 : 1048576)) throw new RuntimeException('无效的加密消息格式', 400);
+        // The browser includes the prefix in data. Validate an explicit iv only if supplied.
+        if ($message['data'] === '' || strlen($message['data']) > 1048576 ||
+            (array_key_exists('iv', $message) && (!is_string($message['iv']) || $message['iv'] === '' || strlen($message['iv']) > 128))) {
+            throw new RuntimeException('无效的加密消息格式', 400);
+        }
     }
     $receipt = lookupRequestReceipt($roomData, $identity, 'message', $fingerprint);
     if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'message', $receipt)];

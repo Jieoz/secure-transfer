@@ -36,6 +36,19 @@ class E2EEAPI(Fixture):
             rows = list(pool.map(lambda i: self.request('create-room.php', dict(room='racecreate', client_id='testclient01', mode='e2ee-v1', envelopeVersion=1, request_id='create_parallel_%02d' % i), base=i), range(3)))
         self.assertEqual(sorted(row[0] for row in rows), [200, 409, 409])
 
+    def test_prefixed_message_envelope_replays_unchanged(self):
+        self.create()
+        # The browser carries the prefix in data, not in a second iv property.
+        message = dict(encrypted=True, envelopeVersion=1, data='b3BhcXVlLWJyb3dzZXItZW52ZWxvcGU=')
+        first = self.send(room='newroom', message=message)
+        self.assertTrue(first[1]['success'], first)
+        self.assertEqual(first, self.send(room='newroom', message=message))
+        self.assertEqual([m['content'] for m in self.room('newroom')['messages']], [message])
+        for invalid in (dict(iv=None), dict(data=''), dict(data='x' * 1048577)):
+            status, body = self.send(room='newroom', message=dict(message, **invalid), request_id='invalid_request_001')
+            self.assertEqual(status, 400)
+            self.assertFalse(body['success'])
+
     def test_message_strict_receipts_and_clear_instance(self):
         instance = self.create()[1]['data']['room_instance']
         valid = dict(encrypted=True, envelopeVersion=1, iv='aXY=', data='b3BhcXVl')
