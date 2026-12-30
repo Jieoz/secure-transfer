@@ -42,6 +42,16 @@ async function receive(page, text) {
       await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       context.on('page', page => page.on('pageerror', e => errors.push(e.message)));
     }
+    // Keep these v1.3 journeys on actual existing legacy rooms. The current UI
+    // explicitly probes instead of creating a room when a visitor mistypes its ID.
+    for (const room of ['browserold', 'browsernew']) {
+      const result = await fetch(`${origin}/api/client-ping.php`, {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({room, client_id: 'legacy_seed_client', ua: 'legacy fixture'})}).then(r => r.json());
+      assert.equal(result.success, true);
+      assert.equal(result.data.mode, 'legacy');
+      assert.equal(result.data.latest_message_id, 0);
+    }
     const a = await contexts[0].newPage(), b = await contexts[1].newPage();
     await check('late-join-bidirectional', async () => {
       await ready(b, 'browserold');

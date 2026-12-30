@@ -69,6 +69,7 @@ a.fl { color: #1565c0; }
   var room = '';
   var lastId = 0;
   var timer = null;
+  var generation = 0;
   var clientId = 'lite_' + (new Date().getTime()) + '_' + Math.floor(Math.random() * 100000);
 
   function $(id) { return document.getElementById(id); }
@@ -128,10 +129,12 @@ a.fl { color: #1565c0; }
 
   function poll() {
     if (!room) { return; }
+    var current = generation;
     xhr('GET', API + 'get-history.php?room=' + encodeURIComponent(room) +
         '&after=' + lastId + '&client_id=' + encodeURIComponent(clientId), null, false,
       function (data) {
-        if (!data || !data.success || !data.data) { return; }
+        if (current !== generation || !data || !data.success || !data.data) { return; }
+        if (data.data.mode !== 'legacy') { blockRoom(); return; }
         var hist = data.data.history || [];
         var ul = $('msgs');
         for (var i = 0; i < hist.length; i++) {
@@ -150,17 +153,43 @@ a.fl { color: #1565c0; }
     timer = setInterval(poll, 3000);
   }
 
-  function join() {
-    var v = ('' + $('room').value).replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!v) { setStatus('请输入有效房间号'); return; }
-    room = v;
+  function leave() {
+    generation++;
+    if (timer) { clearInterval(timer); timer = null; }
+    room = '';
     lastId = 0;
     $('msgs').innerHTML = '';
-    setStatus('已进入房间: ' + esc(room));
-    // 注册客户端心跳(可选, 失败不阻塞)
-    xhr('POST', API + 'client-ping.php', JSON.stringify({ room: room, client_id: clientId, name: 'lite' }),
-      true, function () {}, function () {});
-    startPoll();
+    $('sendBtn').disabled = $('upBtn').disabled = true;
+  }
+
+  function blockRoom() {
+    leave();
+    setStatus('端到端加密房间不能使用 Lite，请用完整版打开邀请链接。');
+  }
+
+  function join() {
+    leave();
+    var current = generation;
+    var v = ('' + $('room').value).replace(/^\s+|\s+$/g, '');
+    if (!/^(?:[a-zA-Z0-9]{3,12}|[a-zA-Z]+-[a-f0-9]{6}|[a-f0-9]{16})$/.test(v)) {
+      setStatus('请输入有效房间号；邀请链接请使用完整版。'); return;
+    }
+    function failed() { if (current === generation) { setStatus('无法确认房间类型，请重试或使用完整版。'); } }
+    setStatus('正在确认房间类型…');
+    xhr('GET', API + 'room-info.php?room=' + encodeURIComponent(v), null, false, function (probe) {
+      if (current !== generation) { return; }
+      if (!probe || !probe.success || !probe.data || typeof probe.data.exists !== 'boolean') { failed(); return; }
+      if (probe.data.exists && probe.data.mode !== 'legacy') { blockRoom(); return; }
+      xhr('POST', API + 'client-ping.php', JSON.stringify({room: v, client_id: clientId, mode: 'legacy'}), true, function (reply) {
+        if (current !== generation) { return; }
+        if (!reply || !reply.success || !reply.data || reply.data.mode !== 'legacy') { failed(); return; }
+        room = v;
+        $('sendBtn').disabled = false;
+        $('upBtn').disabled = typeof FormData === 'undefined';
+        setStatus('已进入房间: ' + esc(room) + '（兼容模式，Lite 发送不加密）');
+        startPoll();
+      }, failed);
+    }, failed);
   }
 
   function send() {
@@ -221,6 +250,7 @@ a.fl { color: #1565c0; }
   $('refreshBtn').onclick = poll;
   $('upBtn').onclick = upload;
 
+  leave();
   initRoomFromUrl();
   degradeIfNeeded();
 })();
