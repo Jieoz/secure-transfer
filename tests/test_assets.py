@@ -5,7 +5,8 @@ import unittest
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-CANONICAL = {'app.js', 'qrcode.js', 'workspace-ui.js', 'ui.css'}
+CANONICAL = {'app.js', 'qrcode.js', 'workspace-ui.js', 'ui.css', 'crypto.js', 'stream-crypto.js',
+             'libsodium-0.9.0.js', 'libsodium-wrappers-0.9.0.js'}
 
 
 class Resources(HTMLParser):
@@ -30,19 +31,29 @@ class ServedAssetsRegression(unittest.TestCase):
         for value in parser.paths:
             url = urlsplit(value)
             name = PurePosixPath(url.path).name
-            if name not in CANONICAL:
-                continue  # In particular: never inspect crypto.js.
+            self.assertIn(name, CANONICAL, 'unexpected runtime dependency')
             self.assertFalse(url.scheme or url.netloc, 'canonical assets must be local')
             served = (ROOT / url.path).resolve()
             self.assertTrue(served.is_relative_to(ROOT), 'asset escaped checkout')
             self.assertTrue(served.is_file(), value + ' does not exist')
-            self.assertEqual(served.read_bytes(), (ROOT / name).read_bytes(),
-                             'HTML serves stale ' + value + ' rather than canonical ' + name)
+            source = ROOT / 'vendor' / name if name.startswith('libsodium') else ROOT / name
+            self.assertTrue(served.read_bytes() == source.read_bytes(),
+                            'HTML serves stale ' + value + ' rather than canonical ' + name)
             self.assertNotIn(name, seen, 'canonical asset is loaded twice')
             seen.add(name)
             directories.add(str(PurePosixPath(url.path).parent))
         self.assertEqual(seen, CANONICAL, 'index must load every canonical runtime asset')
         self.assertEqual(len(directories), 1, 'HTML mixes asset generations')
+        directory = directories.pop()
+        self.assertRegex(directory, r'^assets/cipheroom-[0-9]{8}-v[0-9]+$')
+        order = [PurePosixPath(p).name for p in parser.paths]
+        for first, second in [('libsodium-0.9.0.js', 'libsodium-wrappers-0.9.0.js'),
+                              ('libsodium-wrappers-0.9.0.js', 'stream-crypto.js'),
+                              ('stream-crypto.js', 'app.js'), ('crypto.js', 'app.js'),
+                              ('app.js', 'workspace-ui.js'), ('qrcode.js', 'workspace-ui.js')]:
+            self.assertLess(order.index(first), order.index(second))
+        for notice in (ROOT / 'LICENSE-qrcode.txt', ROOT / 'vendor/libsodium-NOTICES'):
+            self.assertTrue((ROOT / directory / notice.name).read_bytes() == notice.read_bytes())
 
 
 class BrowserFixtureDependenciesRegression(unittest.TestCase):

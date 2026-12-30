@@ -11,7 +11,10 @@ from php_server import IsolatedPHP
 
 REQUIRED = ('tests/backend-regression.py', 'tests/test_sequence.py', 'tests/test_assets.py',
             'tests/test_api_idempotency.py', 'tests/test_cleanup.py',
-            'tests/browser-core.cjs', 'tests/frontend-reliability.cjs')
+            'tests/browser-core.cjs', 'tests/frontend-reliability.cjs',
+            'tests/test_e2ee_api.py', 'tests/stream-crypto.cjs', 'tests/key-lifecycle.cjs',
+            'tests/e2ee-client.cjs', 'tests/lite-compat.cjs', 'scripts/check-stream-vendor.cjs')
+PHP_BROWSER = ('browser-core.cjs', 'lite-compat.cjs', 'e2ee-client.cjs')
 
 
 def run(command, env=None):
@@ -26,12 +29,14 @@ def main():
         print('INCOMPLETE integration: missing required files: ' + ', '.join(missing), flush=True)
     run([sys.executable, 'tests/backend-regression.py'])
     run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py', '-v'])
-    with IsolatedPHP(browser=True) as server:
-        env = dict(os.environ, CIPHEROOM_TEST_URL=server.url, CIPHEROOM_TEST_ROOT=str(server.web))
-        run(['node', 'tests/browser-core.cjs'], env)
+    run(['node', 'scripts/check-stream-vendor.cjs'])
+    for name in PHP_BROWSER:
+        with IsolatedPHP(browser=True) as server:
+            env = dict(os.environ, CIPHEROOM_TEST_URL=server.url, CIPHEROOM_TEST_ROOT=str(server.web))
+            run(['node', 'tests/' + name], env)
     # New directly runnable Node regressions are picked up without changing this runner.
     for script in sorted((ROOT / 'tests').glob('*.cjs')):
-        if script.name != 'browser-core.cjs':
+        if script.name not in PHP_BROWSER:
             run(['node', str(script)], dict(os.environ, CIPHEROOM_BROWSER_QA='1'))
     if missing:
         print('FAIL: required test lanes are absent; integration is not green.', flush=True)

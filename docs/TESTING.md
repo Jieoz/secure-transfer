@@ -14,6 +14,9 @@ python3 scripts/test-all.py
 `npm test` runs that same Python entry point. Direct development dependencies are
 Playwright 1.66.1 and `@axe-core/playwright` 4.14.1, pinned exactly with integrity
 hashes in the lockfile. These provide browser automation and accessibility checks.
+`libsodium` and `libsodium-wrappers` are pinned to 0.9.0. The application serves
+local bundles, not npm or a CDN. `node scripts/check-stream-vendor.cjs` checks
+the vendored bytes, notices and dependency pins against the installed packages.
 No npm packages are needed for the backend or Python checks. `PHP_CMD` optionally
 selects another PHP executable. An existing compatible browser installation can be
 used with `PLAYWRIGHT_CHROMIUM_EXECUTABLE`; `PLAYWRIGHT_MODULE` optionally selects an
@@ -22,8 +25,8 @@ already-installed Playwright module. Neither override is necessary in CI.
 ## Runner contract
 
 The runner executes all eleven scenarios in `tests/backend-regression.py`, discovers
-all `tests/test_*.py` via stdlib unittest, runs `tests/browser-core.cjs` against its
-own disposable PHP server, and then executes every other `tests/*.cjs` directly
+all `tests/test_*.py` via stdlib unittest, runs the PHP browser journeys against
+separate disposable servers, and then executes all standalone `tests/*.cjs` directly
 with Node. Each command must exit zero. A required-file manifest also requires
 `test_api_idempotency.py`, `test_cleanup.py`, and `frontend-reliability.cjs`;
 missing integration lanes produce exit **2**, not a successful skip. Available
@@ -34,8 +37,7 @@ same project-local dependencies as the real-PHP browser suite, requires no Git
 history, and writes screenshots only to a disposable directory unless
 `CIPHEROOM_QA_SCREENSHOTS` selects an explicit output directory.
 
-Direct Node regression files other than `browser-core.cjs` must be standalone
-(they can start their own isolated fixture). The core browser receives
+Every file named in `PHP_BROWSER` receives
 `CIPHEROOM_TEST_URL` and `CIPHEROOM_TEST_ROOT` only from the runner; the URL must be
 an explicitly validated dynamic loopback origin, never a production URL.
 
@@ -47,8 +49,8 @@ the served directory. Source runtime directories are never read or copied.
 Servers bind only dynamically allocated `127.0.0.1` ports and terminate in
 `finally`/context-manager cleanup, including failing assertions. Python HTTP
 clients disable environment proxy discovery; browser requests outside the local
-origin are aborted. The tests never read `crypto.js`; browser fixtures copy it
-byte-for-byte as an application asset and exercise ordinary client operations.
+origin are blocked in integration fixtures. Browser fixtures copy the runtime
+assets byte-for-byte and exercise the client through their public interfaces.
 
 Coverage includes resumable byte-exact transfer and duplicate completion,
 metadata/chunk validation, private task identity/cancel/expiry, lifecycle cleanup,
@@ -60,10 +62,23 @@ baseline recovery, real file-input upload plus user-facing byte-exact download,
 clear-epoch polling, IME admission, and runtime errors.
 
 `test_assets.py` parses the current `index.html` resource URLs, requires the full
-canonical app/QR/workspace/CSS set, and compares each served asset byte-for-byte
-with its root canonical source. It neither hardcodes an asset version nor depends
+canonical app/QR/workspace/CSS, credential, stream and vendor set, and compares
+each served asset byte-for-byte with its canonical source. It also checks load
+order and notices. It neither hardcodes an asset version nor depends
 on retaining previous asset directories. Updating root JS while HTML serves an
 old copy fails this gate.
+
+To publish edited runtime sources, run `python3 scripts/sync-assets.py cipheroom-YYYYMMDD-vN`
+with a **new** dated generation and then run the full suite. Never edit a directory
+already delivered to browsers. The previous generation remains usable by cached pages.
+
+New-room tests use synthetic markers only. The key lifecycle suite exercises
+session, remember, explicit forget, invitation and legacy compatibility behavior.
+The stream suite checks IndexedDB persistence over a reload, byte-exact downloads,
+cancellation and cleanup. The quota case injects a storage error, not a full disk.
+The integrated client journey checks actual PHP responses and browser transfers;
+Lite separately checks refusal of encrypted rooms and legacy message delivery.
+These tests are not a cryptographic audit or a throughput benchmark.
 
 The clear-watermark mutation control changes **only a disposable copy** to reset
 its watermark to zero, recreating the historical clear regression. The exact same

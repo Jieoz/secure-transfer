@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="light dark">
   <title>密链 Cipheroom · 临时传输工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23865332'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h14' stroke='%23fffaf1' stroke-width='2'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="ui.css">
+  <link rel="stylesheet" href="assets/cipheroom-20261230-v8/ui.css">
 </head>
 <body class="workspace">
   <a class="skip-link" href="#messageInput">跳到输入区</a>
@@ -58,10 +58,10 @@
           <div id="historyList" class="history-list" role="log" aria-label="房间传输记录" aria-live="polite" tabindex="0"></div>
           <div id="emptyGuide" class="empty-guide">
             <span class="eyebrow">这个房间还没有内容</span>
-            <h3>把要传的，放在这里。</h3>
-            <p>添加文件或写一段文字，再把房间链接<br class="desktop-break">发给另一台设备。</p>
+            <h3>先邀请，再发送。</h3>
+            <p>等另一台设备进入同一房间后，<br class="desktop-break">再发送文字、文件或语音。</p>
             <div class="empty-actions"><button class="btn btn-primary" type="button" data-add-files>选择文件</button><button class="btn btn-secondary" type="button" data-copy-room>复制房间链接</button></div>
-            <span class="empty-footnote">单个文件最大 500 MB</span>
+            <span class="empty-footnote">单文件上限 500 MiB，含加密开销</span>
           </div>
           <button id="scrollLatestBtn" class="scroll-bottom-btn" type="button" hidden>↓ 回到最新</button>
         </div>
@@ -85,7 +85,7 @@
       </section>
       <div id="roomTools" class="sidebar" role="complementary" aria-labelledby="toolsTitle">
         <div class="sidebar-heading"><h2 id="toolsTitle">房间工具</h2><button id="closeToolsBtn" class="btn btn-quiet mobile-tools" type="button">关闭</button></div>
-        <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>放入内容<small>文件、文字或语音</small></p></div><div><span>02</span><p>分享房间<small>把顶栏链接发给另一台设备</small></p></div><div><span>03</span><p>打开取走<small>进入同一房间，复制或下载</small></p></div></section>
+        <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>分享房间<small>把邀请发给另一台设备</small></p></div><div><span>02</span><p>确认加入<small>新设备从加入时开始接收</small></p></div><div><span>03</span><p>发送内容<small>在另一端复制、下载或收听</small></p></div></section>
         <section class="clients-panel" aria-labelledby="clientsTitle"><h3 id="clientsTitle">在线设备</h3><div id="clientsList" class="clients-list">正在查找设备…</div></section>
         <details id="roomDetails" class="room-details"><summary>房间用量与存放期限</summary><dl class="stats"><div><dt>文字</dt><dd><span id="messageCount">0</span> 条</dd></div><div><dt>文件</dt><dd><span id="fileCount">0</span> 个</dd></div><div><dt>总大小</dt><dd id="totalSize">0 B</dd></div></dl><section class="retention-info" aria-label="存放期限"><p id="retentionRule">正在读取存放期限…</p><p id="retentionExpiry" aria-live="polite"></p><p>打开房间及后续活动会延后预计到期时间。达到无活动期限后，内容等待后续请求触发清理，不保证到秒删除。重要内容请及时保存。</p><button id="refreshRetentionBtn" class="btn btn-quiet" type="button">更新期限</button></section><div id="infoBanner" class="info-banner"><p>清空房间会移除所有设备的文字、文件和语音；不会删除已经下载到设备的文件。</p><button id="dismissBanner" class="btn btn-quiet" type="button">知道了</button></div></details>
         <section class="room-credentials" aria-label="本机密钥">
@@ -98,12 +98,12 @@
   </div>
   <button id="toolsScrim" class="tools-scrim" type="button" tabindex="-1" aria-label="关闭房间工具" hidden></button>
   <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" style="display:none"><div class="modal-content" tabindex="-1"><div class="modal-header"><h2 id="modalTitle">提示</h2><button id="modalClose" class="btn btn-quiet" type="button">关闭</button></div><div id="modalBody" class="modal-body"></div></div></div>
-  <script src="vendor/libsodium-0.9.0.js"></script>
-  <script src="vendor/libsodium-wrappers-0.9.0.js"></script>
-  <script src="stream-crypto.js"></script>
-  <script src="crypto.js"></script>
-  <script src="app.js"></script>
-  <script src="qrcode.js"></script>
-  <script src="workspace-ui.js"></script>
+  <script src="assets/cipheroom-20261230-v8/libsodium-0.9.0.js"></script>
+  <script src="assets/cipheroom-20261230-v8/libsodium-wrappers-0.9.0.js"></script>
+  <script src="assets/cipheroom-20261230-v8/stream-crypto.js"></script>
+  <script src="assets/cipheroom-20261230-v8/crypto.js"></script>
+  <script src="assets/cipheroom-20261230-v8/app.js"></script>
+  <script src="assets/cipheroom-20261230-v8/qrcode.js"></script>
+  <script src="assets/cipheroom-20261230-v8/workspace-ui.js"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 'use strict';
-// Local boundary tests are not a substitute for the optional real PHP browser run.
+// The release runner supplies a new, isolated real PHP server for this suite.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -52,6 +52,12 @@ test('locked E2EE rejects message and encryption downgrade before any network',a
   assert.equal(posts,0);
   assert.equal(h.nodes.get('messageInput').value,'must remain local');
 });
+test('locked and exited workspaces cannot request a remote clear',async()=>{
+  const h=harness();let confirmed=0;
+  h.context.confirm=()=>{confirmed++;return false;};h.encryption.roomKey=null;
+  await h.app.clearRoom();h.app.currentRoom=null;h.app.roomMode=null;await h.app.clearRoom();
+  assert.equal(confirmed,0);
+});
 test('large E2EE files and voice use sealed descriptors and never upload raw metadata',async()=>{
   const h=harness(),size=35*1024*1024,raw={name:'secret-voice.webm',type:'audio/webm',size};
   const desc={id:'prep1',format:'cipheroom-secretstream-v1',size:size+595,manifest:'sealed'};
@@ -64,6 +70,7 @@ test('large E2EE files and voice use sealed descriptors and never upload raw met
   await h.app.uploadFile(raw,{task,isVoice:true,duration:5});
   assert.equal(prepared,1);assert.equal(extra.voice,true);assert.equal(extra.duration,5);
   assert.equal(wire.payload,desc);assert.equal(wire.fields.originalName,'encrypted.bin');
+  assert.equal(wire.fields.room_instance,task.roomInstance);
   assert.equal(wire.fields.originalType,'application/octet-stream');assert.equal(wire.fields.encrypted,'true');
   assert.equal(wire.fields.envelopeVersion,'1');assert.deepEqual(JSON.parse(wire.fields.fileEnvelope),desc);
   assert.equal(JSON.stringify(wire.fields).includes(raw.name),false);
@@ -123,29 +130,16 @@ test('forget waits for abort and cleans only current scoped preparation and loca
   assert.ok(events.includes('remove:boundroom'));assert.ok(!events.some(e=>e.includes('otherroom')));assert.equal(h.app.transfers.length,1);assert.equal(h.app.currentRoom,null);
 });
 
-// scripts/test-all.py runs this file directly rather than passing its earlier PHP fixture.
-// Start another disposable fixture in that case, and never use a configured live site.
+// Standalone tests may run without the PHP fixture. Never contact a configured live site.
 const origin=process.env.CIPHEROOM_TEST_URL;
-if(!origin && process.env.CIPHEROOM_BROWSER_QA) {
-  test('real isolated PHP browser suite', {timeout:160000},()=>{
-    const {spawnSync}=require('node:child_process');
-    const proc=spawnSync(process.env.PYTHON || 'python3',['-c',`
-import os, subprocess, sys
-sys.path.insert(0, 'tests')
-from php_server import IsolatedPHP
-with IsolatedPHP(browser=True) as server:
-    env=dict(os.environ,CIPHEROOM_TEST_URL=server.url,CIPHEROOM_TEST_ROOT=str(server.web))
-    sys.exit(subprocess.run([sys.argv[1],sys.argv[2]],env=env,timeout=145).returncode)
-`,process.execPath,__filename],{cwd:root,stdio:'inherit',timeout:155000});
-    assert.equal(proc.status,0,'real browser checks failed');
-  });
-}
+if (process.env.CIPHEROOM_BROWSER_QA && !origin) throw Error('Run the PHP journey via scripts/test-all.py');
 if(origin) test('real explicit rooms, invites, opaque upload, refresh/resume and two peers',{timeout:135000},async t=>{
   assert.match(origin,/^http:\/\/127\.0\.0\.1:\d+$/);
   const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
   const browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,args:['--no-sandbox','--disable-dev-shm-usage']});
   const errors=[],requests=[],markers=['synthetic-password-0473','sealed-client-name.txt','sealed-refresh-name.dat','sealed-body-456','sealed-A-124','sealed-B-219'];
-  const seen=[];
+  const seen=[], unbound=[];
+  let instance;
   async function peer(width) {
     const ctx=await browser.newContext({viewport:{width,height:840},acceptDownloads:true});
     await ctx.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
@@ -154,6 +148,10 @@ if(origin) test('real explicit rooms, invites, opaque upload, refresh/resume and
     page.on('request',req=>{
       const url=new URL(req.url());if(url.origin!==origin)return;
       const body=req.postDataBuffer();
+      if(instance && req.method()==='POST' && /\/(join-room|client-ping|send-message|clear-room|upload|resumable-upload)\.php$/.test(url.pathname)) {
+        const init = !url.pathname.endsWith('/resumable-upload.php') || body?.includes('name="action"\r\n\r\ninit\r\n');
+        if(init && !body?.includes(instance))unbound.push(url.pathname);
+      }
       const probe=Buffer.concat([Buffer.from(url.pathname+url.search),body || Buffer.alloc(0)]);
       if(markers.some(marker=>probe.includes(marker) || probe.includes(encodeURIComponent(marker))))seen.push(url.pathname);
       requests.push(url.pathname);
@@ -182,6 +180,9 @@ if(origin) test('real explicit rooms, invites, opaque upload, refresh/resume and
   try {
     const a=await peer(1280),b=await peer(360);
     await a.goto(origin);await ready(a);
+    instance=await a.evaluate(()=>app.roomInstance);assert.match(instance,/^[0-9a-f]{32}$/);
+    assert.match(await a.innerText('#copyRoomBtn'),/含密钥/);
+    assert.match(await a.innerText('#emptyGuide'),/先.*邀请/);
     assert.equal(requests.filter(p=>p.endsWith('/create-room.php')).length,1);
     await a.click('#shareRoomBtn');await a.waitForSelector('#roomQr svg');
     const full=await a.inputValue('#shareRoomLink');assert.ok(new URL(full).hash.startsWith('#key='));
@@ -247,6 +248,15 @@ if(origin) test('real explicit rooms, invites, opaque upload, refresh/resume and
     assert.equal(await a.evaluate(async()=>{const db=await app.transferDatabase();return await new Promise(resolve=>{const req=db.transaction('tasks').objectStore('tasks').count();req.onsuccess=()=>resolve(req.result);});}),0);
     t.diagnostic('real PHP: sealed small download and 35 MiB prepared ciphertext refresh/resume byte exact');
     await send(a,b,markers[4]);await send(b,a,markers[5]);
+    const testRoot=process.env.CIPHEROOM_TEST_ROOT;
+    assert.ok(testRoot && path.isAbsolute(testRoot));
+    const id=await a.evaluate(()=>app.currentRoom);assert.match(id,/^[a-zA-Z0-9-]+$/);
+    const stored=fs.readFileSync(path.join(testRoot,'rooms',id+'.json'),'utf8');
+    assert.ok(!markers.some(s=>stored.includes(s)),'credentials, plaintext or metadata reached room JSON');
+    assert.equal(JSON.parse(stored).room_instance,instance);
+    a.once('dialog',d=>d.accept());await a.click('#moreMenuBtn');await a.click('#clearRoomBtn');
+    await b.waitForFunction(()=>!document.querySelector('.history-item'));
+    assert.deepEqual(unbound,[],'room writes should bind the exact instance');
     await b.fill('#roomIdInput','missingabc');await b.click('#joinRoomBtn');await b.waitForSelector('#confirmCreateRoom');await b.click('#modalClose');
     assert.deepEqual(seen,[],'credentials, plaintext and raw metadata must stay local');assert.deepEqual(errors,[]);
     for(const page of [a,b])assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('#historyList').clientHeight>80 && document.querySelector('#sendBtn').getBoundingClientRect().bottom<=innerHeight),true);

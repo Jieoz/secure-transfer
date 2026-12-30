@@ -100,7 +100,7 @@
     function showShare() {
       const instance = getApp();
       if (!instance?.currentRoom) return instance?.showNotification('房间尚未准备好', 'warning');
-      const ready = instance.roomMode === 'e2ee-v1' && !!window.encryption.roomKey;
+      const ready = instance.roomMode === 'e2ee-v1' && !instance._checkingKey && instance.hasBoundKey();
       instance.showModal('分享房间', `<div class="share-room">
         <label for="shareKind">分享方式</label><select id="shareKind">
         ${ready ? '<option value="full">完整链接（包含密钥）</option>' : ''}
