@@ -66,16 +66,19 @@ if ($action === 'init') {
     if (isset($_POST['voiceDuration']) && (!is_numeric($_POST['voiceDuration']) || !is_finite((float)$_POST['voiceDuration']) || (float)$_POST['voiceDuration'] < 0)) transferError('语音时长无效');
     $metadata = uploadMetadata(['name' => $_POST['file_name'], 'type' => $_POST['file_type'], 'size' => (int)$_POST['size']], $_POST);
     if (isset($metadata['error'])) transferError($metadata['error']);
-    $known = withRoomLock($room, function ($data) use ($clientId) {
-        return [$data, isKnownClient($data, $clientId)];
+    $known = withRoomLock($room, function ($data) use ($clientId, $metadata) {
+        validateUploadContract($data, $metadata);
+        return [$data, ['known' => isKnownClient($data, $clientId), 'room_instance' => $data['room_instance'] ?? null]];
     });
-    if (!$known['success']) transferError('无法读取房间', 500);
-    if (!$known['data']) transferError('未登记的客户端不能上传文件', 403);
+    if (!$known['success']) transferError($known['error'], $known['status'] ?? 500);
+    if (!$known['data']['known']) transferError('未登记的客户端不能上传文件', 403);
+    $metadata['_room_instance'] = $known['data']['room_instance'];
     if ($activeTasks >= 128 || $clientTasks >= 8) transferError('待上传任务过多，请取消或稍后重试', 429);
     $id = bin2hex(random_bytes(32));
     $state = ['room' => $room, 'client_id' => $clientId, 'size' => (int)$_POST['size'], 'offset' => 0,
         'metadata' => $metadata, 'filename' => newStoredFilename($metadata['name']),
-        'expires_at' => $now + FILE_TTL, 'complete' => false, 'cancelled' => false];
+        'expires_at' => $now + FILE_TTL, 'complete' => false, 'cancelled' => false,
+        'room_instance' => $known['data']['room_instance']];
     $part = @fopen($private . '/' . $id . '.part', 'x+b');
     if (!$part) transferError('无法创建上传任务', 500);
     @chmod($private . '/' . $id . '.part', 0600);
@@ -93,10 +96,11 @@ $state = json_decode(@file_get_contents($path), true);
 if (!is_array($state) || $state['room'] !== $room || $state['client_id'] !== $clientId) transferError('上传任务不存在或已过期', 404);
 if (!empty($state['cancelled'])) transferError('上传任务已取消', 410);
 // Recheck existing membership without adding any new permission mechanism.
-$check = withRoomLock($room, function ($data) use ($clientId, $id) {
+$check = withRoomLock($room, function ($data) use ($clientId, $id, $state) {
+    if (($state['room_instance'] ?? null) !== ($data['room_instance'] ?? null)) throw new RuntimeException('ROOM_INSTANCE_MISMATCH', 409);
     return [$data, ['known' => isKnownClient($data, $clientId), 'receipt' => findUploadReceipt($data, $id)]];
 });
-if (!$check['success']) transferError('无法读取房间', 500);
+if (!$check['success']) transferError($check['error'], $check['status'] ?? 500);
 if (!$check['data']['known']) transferError('未登记的客户端不能上传文件', 403);
 if (empty($state['complete']) && $check['data']['receipt'] !== null) {
     // Room commit is authoritative after a crash/lost response before task receipt write.

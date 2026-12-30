@@ -21,6 +21,7 @@ if (!$clientId) {
 }
 
 $result = withRoomLock($room, function($roomData) use ($action, $clientId) {
+    if (isE2EERoom($roomData)) throw new RuntimeException('E2EE_REQUIRED', 409);
     if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
         $roomData['clients'] = [];
     }
@@ -43,7 +44,7 @@ $result = withRoomLock($room, function($roomData) use ($action, $clientId) {
         return [$roomData, ['error' => '不支持的操作']];
     }
 
-    return [$roomData, ['encryption' => $roomData['encryption']]];
+    return [$roomData, ['encryption' => publicEncryptionState($roomData)]];
 });
 
 if (!$result['success']) {

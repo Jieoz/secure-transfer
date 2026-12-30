@@ -73,7 +73,7 @@ $responseData = [
     'fileCount' => $fileCount,
     'totalSize' => $totalSize,
     'baseline_id' => $clientBaseline,
-    'encryption' => $roomData['encryption']
+    'encryption' => publicEncryptionState($roomData)
 ];
 
 // 如果请求清空检查，返回房间信息
@@ -84,5 +84,5 @@ if ($clearCheck) {
     ];
 }
 
-respond(true, $responseData);
+respond(true, array_merge($responseData, roomContractFields($roomData)));
 ?>

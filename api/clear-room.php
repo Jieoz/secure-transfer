@@ -45,10 +45,13 @@ $result = withRoomLock($room, function ($roomData) use ($actorId) {
         'last_clear' => $clearTime,
         'clear_id' => uniqid('', true),
         'clients' => $roomData['clients'],
-        'encryption' => buildEncryptionState(true, $actorId),
+        'encryption' => isE2EERoom($roomData) ? publicEncryptionState($roomData) : buildEncryptionState(true, $actorId),
         'kicked' => isset($roomData['kicked']) && is_array($roomData['kicked']) ? $roomData['kicked'] : []
     ];
 
+    foreach (['mode', 'envelopeVersion', 'room_instance', '_creation'] as $field) {
+        if (array_key_exists($field, $roomData)) $cleared[$field] = $roomData[$field];
+    }
     return [$cleared, [
         'message' => '房间已清空',
         'clear_time' => $clearTime,

@@ -5,7 +5,39 @@ if (isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVER['SCRIPT_FILENAME']) 
     exit();
 }
 
+function validFileEnvelope($value, $wireSize) {
+    if (!is_array($value) || count($value) !== 7) return false;
+    foreach (['format', 'id', 'size', 'chunkBytes', 'count', 'iv', 'manifest'] as $key) if (!array_key_exists($key, $value)) return false;
+    // Sealed manifest is opaque, never decoded or interpreted by the server.
+    if ($value['format'] !== 'cipheroom-secretstream-v1' || !is_int($value['size']) || $value['size'] !== $wireSize || $wireSize < 0 || $wireSize > MAX_FILE_SIZE) return false;
+    foreach (['id', 'iv', 'manifest'] as $key) if (!is_string($value[$key]) || $value[$key] === '' || strlen($value[$key]) > ($key === 'manifest' ? 16384 : 256)) return false;
+    return is_int($value['chunkBytes']) && $value['chunkBytes'] > 0 && $value['chunkBytes'] <= 1048576 && is_int($value['count']) && $value['count'] > 0 && $value['count'] <= MAX_FILE_SIZE;
+}
+function validateUploadContract($data, $metadata) {
+    if (array_key_exists('_room_instance', $metadata) && $metadata['_room_instance'] !== ($data['room_instance'] ?? null)) throw new RuntimeException('ROOM_INSTANCE_MISMATCH', 409);
+    if (!isE2EERoom($data)) {
+        if (isset($metadata['fileEnvelope'])) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
+        return;
+    }
+    if (($metadata['encrypted'] ?? null) !== true || ($metadata['envelopeVersion'] ?? null) !== 1 ||
+        !validFileEnvelope($metadata['fileEnvelope'] ?? null, $metadata['_wire_size'] ?? -1) ||
+        ($metadata['name'] ?? '') !== 'encrypted.bin' || ($metadata['type'] ?? '') !== 'application/octet-stream' ||
+        ($metadata['size'] ?? -1) !== ($metadata['_wire_size'] ?? -2) || !empty($metadata['voice'])) throw new RuntimeException('E2EE_REQUIRED', 400);
+}
+
 function uploadMetadata($file, $fields) {
+    if (isset($fields['fileEnvelope']) || isset($fields['envelopeVersion'])) {
+        $raw = $fields['fileEnvelope'] ?? null;
+        if (!is_string($raw) || strlen($raw) > 16384 || strlen($raw) === 0) return ['error' => '无效的fileEnvelope'];
+        $envelope = json_decode($raw, true);
+        if (!validFileEnvelope($envelope, (int)$file['size'])) return ['error' => '无效的fileEnvelope'];
+        if (($fields['encrypted'] ?? null) !== 'true' || ($fields['envelopeVersion'] ?? null) !== '1' ||
+            ($fields['originalName'] ?? null) !== 'encrypted.bin' || ($fields['originalType'] ?? null) !== 'application/octet-stream' ||
+            ($fields['originalSize'] ?? null) !== (string)$file['size'] || $file['name'] !== 'encrypted.bin' || $file['type'] !== 'application/octet-stream') return ['error' => 'E2EE上传必须使用密文元数据'];
+        foreach (['isVoice', 'voiceDuration', 'voiceMime'] as $field) if (isset($fields[$field])) return ['error' => '语音元数据必须封装于密文'];
+        return ['name' => 'encrypted.bin', 'type' => 'application/octet-stream', 'size' => (int)$file['size'], 'encrypted' => true,
+            'voice' => false, 'duration' => 0, 'mime' => '', 'envelopeVersion' => 1, 'fileEnvelope' => $envelope, '_wire_size' => (int)$file['size']];
+    }
     $encrypted = ($fields['encrypted'] ?? 'false') === 'true';
     $originalName = $encrypted ? ($fields['originalName'] ?? $file['name']) : $file['name'];
     $originalType = $encrypted ? ($fields['originalType'] ?? $file['type']) : $file['type'];
@@ -82,6 +114,7 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
     $filename = $filename === null ? newStoredFilename($metadata['name']) : $filename;
     $path = UPLOADS_DIR . '/' . $filename;
     $result = withRoomLock($room, function ($roomData) use ($source, $metadata, $httpUpload, $filename, $path, $uploadId, $clientId, $identity, $fingerprint) {
+        validateUploadContract($roomData, $metadata);
         if ($identity !== null) {
             $receipt = lookupRequestReceipt($roomData, $identity, 'upload', $fingerprint);
             if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'upload', $receipt)];
@@ -110,6 +143,10 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
             'name' => $metadata['name'], 'filename' => $filename, 'type' => $metadata['type'],
             'size' => $metadata['size'], 'encrypted' => $metadata['encrypted']
         ];
+        if (isset($metadata['fileEnvelope'])) {
+            $content['envelopeVersion'] = 1;
+            $content['fileEnvelope'] = $metadata['fileEnvelope'];
+        }
         if ($metadata['voice']) {
             $content['voice'] = true;
             $content['duration'] = $metadata['duration'];

@@ -52,7 +52,8 @@ if ($method === 'POST') {
     }
 
     // Serialize the entire read/modify/write with upload and lifecycle cleanup.
-    $transaction = withRoomLock($room, function ($roomData) use ($clientId, $ua, $now) {
+    $transaction = withRoomLock($room, function ($roomData) use ($clientId, $ua, $now, $input) {
+    if (isE2EERoom($roomData)) validateRoomContract($roomData, $input, true);
     if (!isset($roomData['kicked']) || !is_array($roomData['kicked'])) {
         $roomData['kicked'] = [];
     }
@@ -109,14 +110,15 @@ if ($method === 'POST') {
         }
     }
 
-    return [$roomData, [
+    return [$roomData, array_merge([
         'clients' => getPublicClients($roomData['clients']),
         'client' => getClientPublicRecord($roomData['clients'][$clientId]),
         'latest_message_id' => get_latest_item_id($roomData),
-        'encryption' => $roomData['encryption']
-    ]];
+        'encryption' => publicEncryptionState($roomData)
+    ], roomContractFields($roomData))];
     });
     if (!$transaction['success'] || isset($transaction['data']['error'])) {
+        if (!$transaction['success']) http_response_code($transaction['status'] ?? 500);
         respond(false, null, $transaction['error'] ?? ($transaction['data']['error'] ?? '保存客户端失败'));
     }
     respond(true, $transaction['data']);
@@ -127,11 +129,11 @@ if ($method === 'POST') {
     $roomData = loadRoomData($room);
     $clients = isset($roomData['clients']) && is_array($roomData['clients']) ? $roomData['clients'] : [];
 
-    respond(true, [
+    respond(true, array_merge([
         'clients' => getPublicClients($clients),
         'latest_message_id' => get_latest_item_id($roomData),
-        'encryption' => $roomData['encryption']
-    ]);
+        'encryption' => publicEncryptionState($roomData)
+    ], roomContractFields($roomData)));
 } else {
     respond(false, null, '只支持GET/POST');
 }

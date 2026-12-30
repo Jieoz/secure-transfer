@@ -204,15 +204,18 @@ function getRoomFile($room) {
     return ROOMS_DIR . '/' . $room . '.json';
 }
 
+require_once __DIR__ . '/room-contract.php';
+
 function loadRoomData($room) {
     $file = getRoomFile($room);
+    $existing = file_exists($file) ? json_decode(file_get_contents($file), true) : null;
     $encryptionDefaults = [
         'enabled' => false,
         'key' => null,
         'updated_at' => null,
         'updated_by' => null
     ];
-    $defaultEncryption = buildEncryptionState(true, 'system');
+    $defaultEncryption = is_array($existing) && isE2EERoom($existing) ? publicEncryptionState($existing) : buildEncryptionState(true, 'system');
     $defaults = [
         'messages' => [],
         'files' => [],
@@ -227,7 +230,7 @@ function loadRoomData($room) {
         return $defaults;
     }
 
-    $data = json_decode(file_get_contents($file), true);
+    $data = $existing;
     if (!is_array($data)) {
         throw new RuntimeException('房间数据无法读取', 500);
     }
@@ -247,6 +250,10 @@ function loadRoomData($room) {
         $data['kicked'] = [];
     }
 
+    if (isE2EERoom($data)) {
+        $data['encryption'] = publicEncryptionState($data);
+        return $data;
+    }
     if (!isset($data['encryption']) || !is_array($data['encryption'])) {
         $data['encryption'] = $defaultEncryption;
     } else {
@@ -281,7 +288,7 @@ function saveRoomData($room, $data) {
     return $written;
 }
 
-function withRoomLock($room, $callback) {
+function withRoomLock($room, $callback, $initializer = null) {
     // Shared lifecycle gate: cleanup may only sweep when no room is updating.
     $storageLock = fopen(ROOMS_DIR . '/.storage.lock', 'c');
     if (!$storageLock || !flock($storageLock, LOCK_SH)) {
@@ -289,14 +296,14 @@ function withRoomLock($room, $callback) {
         return ['success' => false, 'error' => '无法锁定存储'];
     }
     try {
-        return withRoomLockInternal($room, $callback);
+        return withRoomLockInternal($room, $callback, $initializer);
     } finally {
         flock($storageLock, LOCK_UN);
         fclose($storageLock);
     }
 }
 
-function withRoomLockInternal($room, $callback) {
+function withRoomLockInternal($room, $callback, $initializer = null) {
     $file = getRoomFile($room);
     $lockFile = $file . '.lock';
     $lockHandle = fopen($lockFile, 'c');
@@ -310,7 +317,7 @@ function withRoomLockInternal($room, $callback) {
             return ['success' => false, 'error' => '无法锁定房间数据'];
         }
 
-        $roomData = loadRoomData($room);
+        $roomData = !file_exists($file) && $initializer !== null ? $initializer() : loadRoomData($room);
         $callbackResult = $callback($roomData);
         if (!is_array($callbackResult) || count($callbackResult) < 2) {
             flock($lockHandle, LOCK_UN);
@@ -332,7 +339,7 @@ function withRoomLockInternal($room, $callback) {
     } catch (Exception $e) {
         @flock($lockHandle, LOCK_UN);
         @fclose($lockHandle);
-        return ['success' => false, 'error' => $e->getMessage(), 'status' => in_array($e->getCode(), [400, 409, 429], true) ? $e->getCode() : 500];
+        return ['success' => false, 'error' => $e->getMessage(), 'status' => in_array($e->getCode(), [400, 403, 404, 409, 429], true) ? $e->getCode() : 500];
     }
 }
 

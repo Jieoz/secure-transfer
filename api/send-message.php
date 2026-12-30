@@ -38,6 +38,12 @@ $identity = requestIdentity($input);
 $fingerprint = requestFingerprint($message);
 
 $result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint) {
+    if (isE2EERoom($roomData)) {
+        foreach ($message as $field => $value) if (!in_array($field, ['encrypted', 'envelopeVersion', 'iv', 'data'], true)) throw new RuntimeException('无效的加密消息字段', 400);
+        if (($message['encrypted'] ?? null) !== true) throw new RuntimeException('E2EE_REQUIRED', 400);
+        if (($message['envelopeVersion'] ?? null) !== 1) throw new RuntimeException('UNSUPPORTED_ENVELOPE_VERSION', 400);
+        foreach (['iv', 'data'] as $field) if (!isset($message[$field]) || !is_string($message[$field]) || $message[$field] === '' || strlen($message[$field]) > ($field === 'iv' ? 128 : 1048576)) throw new RuntimeException('无效的加密消息格式', 400);
+    }
     $receipt = lookupRequestReceipt($roomData, $identity, 'message', $fingerprint);
     if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'message', $receipt)];
     admitRequestReceipt($roomData, $identity);

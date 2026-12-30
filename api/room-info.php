@@ -25,5 +25,9 @@ respond(true, [
     'last_activity' => $lastActivity,
     'expires_at' => $lastActivity === null ? null : $lastActivity + FILE_TTL,
     'now' => time(),
-    'cleanup_mode' => 'lazy'
+    'cleanup_mode' => 'lazy',
+    'exists' => is_array($data),
+    'mode' => is_array($data) ? ($data['mode'] ?? 'legacy') : null,
+    'envelopeVersion' => is_array($data) && ($data['mode'] ?? 'legacy') === 'e2ee-v1' ? ($data['envelopeVersion'] ?? null) : null,
+    'room_instance' => is_array($data) ? ($data['room_instance'] ?? null) : null
 ]);
