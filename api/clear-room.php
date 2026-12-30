@@ -17,7 +17,8 @@ if (!$actorId) {
     respond(false, null, '缺少或无效的client_id');
 }
 
-$result = withRoomLock($room, function ($roomData) use ($actorId) {
+$result = withRoomLock($room, function ($roomData) use ($actorId, $input) {
+    validateRoomInstance($roomData, $input);
     if (!isKnownClient($roomData, $actorId)) {
         return [$roomData, ['error' => '未登记的客户端不能清空房间']];
     }
@@ -58,9 +59,10 @@ $result = withRoomLock($room, function ($roomData) use ($actorId) {
         'clear_id' => $cleared['clear_id'],
         '_unlink' => $paths
     ]];
-});
+}, 'missingRoom');
 
 if (!$result['success']) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? '清空失败');
 }
 if (isset($result['data']['error'])) {

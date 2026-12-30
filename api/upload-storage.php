@@ -35,8 +35,10 @@ function uploadMetadata($file, $fields) {
             ($fields['originalName'] ?? null) !== 'encrypted.bin' || ($fields['originalType'] ?? null) !== 'application/octet-stream' ||
             ($fields['originalSize'] ?? null) !== (string)$file['size'] || $file['name'] !== 'encrypted.bin' || $file['type'] !== 'application/octet-stream') return ['error' => 'E2EE上传必须使用密文元数据'];
         foreach (['isVoice', 'voiceDuration', 'voiceMime'] as $field) if (isset($fields[$field])) return ['error' => '语音元数据必须封装于密文'];
-        return ['name' => 'encrypted.bin', 'type' => 'application/octet-stream', 'size' => (int)$file['size'], 'encrypted' => true,
+        $metadata = ['name' => 'encrypted.bin', 'type' => 'application/octet-stream', 'size' => (int)$file['size'], 'encrypted' => true,
             'voice' => false, 'duration' => 0, 'mime' => '', 'envelopeVersion' => 1, 'fileEnvelope' => $envelope, '_wire_size' => (int)$file['size']];
+        if (array_key_exists('room_instance', $fields)) $metadata['_room_instance'] = $fields['room_instance'];
+        return $metadata;
     }
     $encrypted = ($fields['encrypted'] ?? 'false') === 'true';
     $originalName = $encrypted ? ($fields['originalName'] ?? $file['name']) : $file['name'];

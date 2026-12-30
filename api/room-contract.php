@@ -16,7 +16,13 @@ function latestRoomItem($data) {
     foreach (array_merge($data['messages'], $data['files']) as $item) $id = max($id, (int)($item['id'] ?? 0));
     return $id;
 }
+function validateRoomInstance($data, $input) {
+    if (array_key_exists('room_instance', $input) && $input['room_instance'] !== ($data['room_instance'] ?? null)) {
+        throw new RuntimeException('ROOM_INSTANCE_MISMATCH', 409);
+    }
+}
 function validateRoomContract($data, $input, $required = false) {
+    validateRoomInstance($data, $input);
     if (($required || isset($input['mode'])) && ($input['mode'] ?? null) !== roomMode($data)) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
     if (isE2EERoom($data) && ($input['envelopeVersion'] ?? null) !== 1) throw new RuntimeException('UNSUPPORTED_ENVELOPE_VERSION', 400);
 }

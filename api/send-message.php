@@ -37,7 +37,8 @@ if (!$message['encrypted'] && strlen($message['data']) > 5000) {
 $identity = requestIdentity($input);
 $fingerprint = requestFingerprint($message);
 
-$result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint) {
+$result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint, $input) {
+    validateRoomInstance($roomData, $input);
     if (isset($message['envelopeVersion']) && !isE2EERoom($roomData)) {
         throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
     }

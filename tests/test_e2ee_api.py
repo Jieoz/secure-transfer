@@ -202,6 +202,29 @@ class E2EEAPI(Fixture):
         self.assertEqual(result[0], 409)
         self.assertFalse(result[1]['success'])
 
+    def test_recreated_room_rejects_late_actions_for_previous_instance(self):
+        old = self.create()[1]['data']['room_instance']
+        path = self.roompath('newroom')
+        path.unlink()  # reproduce expiry in disposable storage
+        new = self.create(request_id='second_creation_0002')[1]['data']['room_instance']
+        self.assertNotEqual(old, new)
+        before = path.read_bytes()
+        args = dict(room='newroom', client_id='testclient01', room_instance=old,
+                    mode='e2ee-v1', envelopeVersion=1)
+        blob = ('encrypted.bin', 'application/octet-stream', b'abc')
+        fields = self.uploadfields(room_instance=old)
+        posted = dict(args, request_id='old_message_0001', message=dict(encrypted=True, envelopeVersion=1, data='opaque'))
+        init = dict(fields, action='init', size='3', file_name=blob[0], file_type=blob[1])
+        for endpoint, body, payload in [('join-room.php', args, None), ('client-ping.php', args, None),
+                                        ('send-message.php', posted, None), ('upload.php', fields, blob),
+                                        ('resumable-upload.php', init, blob), ('clear-room.php', args, None)]:
+            with self.subTest(endpoint=endpoint):
+                code, response = self.request(endpoint, body, blob=payload)
+                self.assertEqual(code, 409)
+                self.assertEqual(response['error'], 'ROOM_INSTANCE_MISMATCH')
+                self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.request('send-message.php', dict(posted, room_instance=new))[0], 200)
+
     def test_expired_e2ee_requests_do_not_create_legacy_rooms(self):
         payload = dict(room='gonefixture', client_id='testclient01', mode='e2ee-v1', envelopeVersion=1)
         with self.subTest('history'):
