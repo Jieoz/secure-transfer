@@ -179,8 +179,11 @@ class SecureTransferApp {
         try {
             if (new URL(initial).searchParams.has('room') || /^#(?:key|invite)=/.test(new URL(initial).hash)) await this.enterInvitation(initial);
             else await this.createNewRoom();
-            await this.restoreTransfers();
-            if (window.CipheroomStream) await window.CipheroomStream.cleanup();
+            this._restorePromise=this.restoreTransfers();
+            try {await this._restorePromise;} finally {this._restorePromise=null;}
+            if (window.CipheroomStream) window.CipheroomStream.cleanup().catch(()=>{
+                this.showNotification('未能清理过期文件缓存，请检查浏览器存储权限','warning');
+            });
         } catch (error) {
             this.setKeyState('error', '房间尚未就绪：' + error.message);
             this.showNotification('房间尚未就绪：' + error.message, 'error');
@@ -1077,7 +1080,8 @@ class SecureTransferApp {
             const actions = ['waiting','preparing','uploading'].includes(t.state) ? ['pause','cancel'] : ['failed','uncertain'].includes(t.state) ? ['retry','remove'] : ['paused','restored'].includes(t.state) ? ['resume','cancel','remove'] : ['remove'];
             if (t.restartRequired && ['failed','paused','restored'].includes(t.state)) actions.splice(0, actions.length, 'restart', 'remove');
             const names = {pause:'暂停',cancel:'取消',resume:'继续',retry:'重试',restart:'重新上传',remove:'移除'};
-            return `<div class="transfer-item" data-transfer-id="${this.escapeHtml(t.id)}"><span class="transfer-name">${this.escapeHtml(t.name)}</span><span class="transfer-state" role="status">${labels[t.state]}${t.payload ? ' · ' + Math.floor((t.offset || 0) / Math.max(1,t.payload.size) * 100) + '%' : ''}${t.error ? ' · ' + this.escapeHtml(t.error) : ''}${t.room !== this.currentRoom ? ' · 房间 ' + this.escapeHtml(t.room) : ''}${t.restartRequired ? ' · 原上传任务已失效或取消；可使用已准备文件重新上传（从头开始）' : ''}${!t.payload && !['uploaded','cancelled'].includes(t.state) ? ' · 未保存，刷新后需重新选择文件' : ''}${t.payload && !t.persisted && !['uploaded','cancelled'].includes(t.state) ? ' · 仅本页可恢复' : ''}</span><div class="transfer-actions">${actions.map(a => `<button type="button" data-action="${a}" data-id="${this.escapeHtml(t.id)}">${names[a]}</button>`).join('')}</div></div>`;
+            const scope=t.tabOnly && t.persisted ? ' · 存储受限，仅本标签页可恢复' : '';
+            return `<div class="transfer-item" data-transfer-id="${this.escapeHtml(t.id)}"><span class="transfer-name">${this.escapeHtml(t.name)}</span><span class="transfer-state" role="status">${labels[t.state]}${scope}${t.payload ? ' · ' + Math.floor((t.offset || 0) / Math.max(1,t.payload.size) * 100) + '%' : ''}${t.error ? ' · ' + this.escapeHtml(t.error) : ''}${t.room !== this.currentRoom ? ' · 房间 ' + this.escapeHtml(t.room) : ''}${t.restartRequired ? ' · 原上传任务已失效或取消；可使用已准备文件重新上传（从头开始）' : ''}${!t.payload && !['uploaded','cancelled'].includes(t.state) ? ' · 未保存，刷新后需重新选择文件' : ''}${t.payload && !t.persisted && !['uploaded','cancelled'].includes(t.state) ? ' · 仅本页可恢复' : ''}</span><div class="transfer-actions">${actions.map(a => `<button type="button" data-action="${a}" data-id="${this.escapeHtml(t.id)}">${names[a]}</button>`).join('')}</div></div>`;
         }).join('');
     }
 
@@ -1102,13 +1106,17 @@ class SecureTransferApp {
                     if(!result?.success)throw new Error(result?.error || '传输未完成');
                     if (!['paused','cancelled'].includes(task.state)) {
                         task.state = 'uploaded'; task.result = result; task.offset = task.payload ? task.payload.size : task.file.size;
-                        await this.saveTransfer(task, true);
+                        if(await this.saveTransfer(task,true)===false)task.error='已提交，本地任务清理未完成';
                         // A local cleanup failure must not turn a confirmed receipt into a retry.
                         try {await this.discardPreparation(task);}catch(_){task.error='已提交，密文缓存清理未完成';}
                         task.file = null; task.payload = null;
                     }
                 } catch (error) {
-                    if (!['paused','cancelled'].includes(task.state)) { task.state = task.smallUncertain ? 'uncertain' : 'failed'; task.error = error.message || '网络错误'; }
+                    if (!['paused','cancelled'].includes(task.state)) {
+                        const storage = task.state==='preparing' && ['QuotaExceededError','TimeoutError','SecurityError','NotAllowedError'].includes(error.name);
+                        task.state = task.smallUncertain ? 'uncertain' : 'failed';
+                        task.error = storage ? '浏览器存储不可用，尚未提交。请检查站点权限或可用空间' : error.message || '传输失败，请重试';
+                    }
                     await this.saveTransfer(task);
                     if(task.state==='cancelled')await this.discardPreparation(task);
                     if(task.state==='failed' || task.state==='uncertain')this.setKeyState('error',task.error);
@@ -1149,42 +1157,123 @@ class SecureTransferApp {
         }
     }
 
+    async withTaskTimeout(operation,onTimeout) {
+        let timer;
+        try {
+            return await Promise.race([operation,new Promise((_,reject)=>{
+                timer=setTimeout(()=>{
+                    reject(new Error('读取或保存传输任务超时，请检查浏览器存储'));
+                    try {onTimeout?.();} catch(_) {} // already committed
+                },2500);
+            })]);
+        } finally {clearTimeout(timer);}
+    }
+
     async transferDatabase() {
         if (!window.indexedDB) throw new Error('本地存储不可用');
-        if (!this._transferDB) this._transferDB = new Promise((resolve,reject) => {
+        if(this._transferDB)return this._transferDB;
+        const pending=this.withTaskTimeout(new Promise((resolve,reject) => {
             const request = indexedDB.open('cipheroom-transfer-v1', 1);
             request.onupgradeneeded = () => request.result.createObjectStore('tasks', {keyPath:'id'});
-            request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
-        });
-        return this._transferDB;
+            request.onsuccess=()=>{
+                const db=request.result;
+                if(this._transferDB!==pending){db.close();return;}
+                db.onversionchange=()=>{db.close();if(this._transferDB===pending)this._transferDB=null;};
+                resolve(db);
+            };
+            request.onerror=()=>reject(request.error);
+        }));
+        this._transferDB=pending;
+        try {return await pending;}
+        catch(e){if(this._transferDB===pending)this._transferDB=null;throw e;}
+    }
+
+    sealedFields(desc,instance) {
+        return {encrypted:'true',envelopeVersion:'1',room_instance:instance,originalName:'encrypted.bin',originalType:'application/octet-stream',originalSize:String(desc.size),fileEnvelope:JSON.stringify(desc)};
+    }
+
+    sessionBytes(task) {
+        const {payload,sessionCipher}=task;
+        if(payload?.format!==window.CipheroomStream.format || payload.count!==1 || !Number.isSafeInteger(payload.size) || payload.size<17 || payload.size>1048576+17 ||
+            typeof sessionCipher!=='string' || sessionCipher.length!==4*Math.ceil(payload.size/3))throw new Error('标签页中的密文不完整，请重新选择文件');
+        const raw=atob(sessionCipher);
+        if(raw.length!==payload.size)throw new Error('标签页中的密文长度不匹配，请重新选择文件');
+        return Uint8Array.from(raw,c=>c.charCodeAt(0));
     }
 
     async saveTransfer(task, remove = false) {
         if (['cancelled','uploaded','expired'].includes(task.state)) remove = true;
         if (!task.payload && !remove) return;
         try {
+            const record={id:task.id,name:task.fields?.fileEnvelope?'encrypted.bin':task.name,room:task.room,roomInstance:task.roomInstance,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.fields?.fileEnvelope?{}:task.options,smallUncertain:task.smallUncertain,requestId:task.requestId,firstSubmittedAt:task.firstSubmittedAt,receiptConflict:task.receiptConflict,restartRequired:!!task.restartRequired};
+            if(task.tabOnly) {
+                const k='cipheroom:transfer:v1:'+task.id;
+                if(remove)sessionStorage.removeItem(k);
+                else {
+                    if(!task.fields?.fileEnvelope || !task.sessionCipher || !task.requestId)throw new Error('没有可保存的加密任务');
+                    sessionStorage.setItem(k,JSON.stringify({...record,sessionCipher:task.sessionCipher}));
+                }
+                task.persisted=!remove;
+                return true;
+            }
             const db = await this.transferDatabase();
-            await new Promise((resolve,reject) => {
-                const tx = db.transaction('tasks','readwrite'); const store = tx.objectStore('tasks');
+            const tx=db.transaction('tasks','readwrite');
+            await this.withTaskTimeout(new Promise((resolve,reject) => {
+                const store = tx.objectStore('tasks');
                 if (remove) store.delete(task.id);
-                else store.put({id:task.id,name:task.fields?.fileEnvelope?'encrypted.bin':task.name,room:task.room,roomInstance:task.roomInstance,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.fields?.fileEnvelope?{}:task.options,smallUncertain:task.smallUncertain,requestId:task.requestId,firstSubmittedAt:task.firstSubmittedAt,receiptConflict:task.receiptConflict,restartRequired:!!task.restartRequired});
+                else store.put(record);
                 tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
-            }); task.persisted = !remove;return true;
+            }),()=>tx.abort()); task.persisted = !remove;return true;
         } catch (_) { task.persisted = false;return false; }
     }
 
     async restoreTransfers() {
         this.ensureTransferUI();
+        const rows=[];
         try {
-            const db = await this.transferDatabase();
-            const rows = await new Promise((resolve,reject) => { const r=db.transaction('tasks').objectStore('tasks').getAll(); r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
-            for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) {
-                if(row.fields?.fileEnvelope && row.room===this.currentRoom && row.roomInstance===this.roomInstance && window.encryption.roomKey) {
-                    try {row.name=(await window.CipheroomStream.openMetadata(row.payload,window.encryption)).name;}catch(_){row.name='加密文件';}
-                }
-                this.transfers.push({...row,state:'restored',persisted:true});
+            const prefix='cipheroom:transfer:v1:';
+            for(const k of Object.keys(sessionStorage).filter(k=>k.startsWith(prefix))) {
+                try {
+                    const row=JSON.parse(sessionStorage.getItem(k));
+                    if(!/^task-[0-9a-f]{48}$/.test(row.id) || k!==prefix+row.id || !/^[0-9a-f]{48}$/.test(row.requestId) ||
+                        !/^[0-9a-f]{32}$/.test(row.roomInstance) || !row.room || !row.clientId || row.uploadId ||
+                        row.fields?.fileEnvelope!==JSON.stringify(row.payload) || row.fields.room_instance!==row.roomInstance)throw new Error();
+                    this.sessionBytes(row);
+                    rows.push({id:row.id,room:row.room,clientId:row.clientId,roomInstance:row.roomInstance,requestId:row.requestId,
+                        payload:row.payload,fields:this.sealedFields(row.payload,row.roomInstance),name:'encrypted.bin',options:{},offset:0,
+                        firstSubmittedAt:row.firstSubmittedAt,smallUncertain:row.smallUncertain,receiptConflict:row.receiptConflict,
+                        tabOnly:true,sessionCipher:row.sessionCipher});
+                } catch(_) {this.showNotification('标签页传输任务不完整，请核对历史记录','warning');}
             }
-        } catch (_) {}
+        } catch(_) {}
+        // A blocked persistent store must not hide the independent tab journal.
+        if(rows.length)await this.restoreTransferRows(rows);
+        const known=new Set(this.transfers.map(t=>t.id));
+        this._transferReadFailed=false;
+        let saved;
+        try {
+            const db=await this.transferDatabase();
+            const tx=db.transaction('tasks');
+            saved=await this.withTaskTimeout(new Promise((resolve,reject)=>{
+                const r=tx.objectStore('tasks').getAll();
+                r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+                tx.onabort=()=>reject(tx.error);
+            }),()=>tx.abort());
+        } catch (_) {
+            this._transferReadFailed=true;
+            this.showNotification('未能读取本机传输任务，请检查浏览器存储后刷新','warning');
+            return;
+        }
+        await this.restoreTransferRows(saved.filter(row=>!known.has(row.id)));
+    }
+
+    async restoreTransferRows(rows) {
+        for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) {
+            if(row.fields?.fileEnvelope && row.room===this.currentRoom && row.roomInstance===this.roomInstance && window.encryption.roomKey) {
+                try {row.name=(await window.CipheroomStream.openMetadata(row.payload,window.encryption)).name;}catch(_){row.name='加密文件';}
+            }
+            this.transfers.push({...row,state:'restored',persisted:true});
+        }
         await this.expireTransfers();
         this.renderTransfers();
     }
@@ -1225,11 +1314,13 @@ class SecureTransferApp {
     }
 
     async discardPreparation(task) {
+        if(task.tabOnly){task.sessionCipher=null;return;}
         if(task.payload?.format==='cipheroom-secretstream-v1')await window.CipheroomStream.remove(task.payload.id);
     }
 
     async readPayloadSlice(task,start,end) {
         this.checkTransfer(task);
+        if(task.tabOnly)return new Blob([this.sessionBytes(task).subarray(start,end)],{type:'application/octet-stream'});
         if(task.payload?.format==='cipheroom-secretstream-v1')return window.CipheroomStream.readSlice(task.payload,start,end);
         if(this.roomMode==='e2ee-v1' || !(task.payload instanceof Blob))throw new Error('文件准备记录不可用，请重新选择文件');
         return task.payload.slice(start,end,task.payload.type);
@@ -1333,13 +1424,15 @@ class SecureTransferApp {
             const meta=options.isVoice ? {voice:true,duration:Number(options.duration)||0} : {};
             this.setKeyState('preparing');
             try {
-                task.preparing=stream.encryptToStore(file,window.encryption,this.requestId(),meta,{signal:controller.signal,onProgress:({loaded,total})=>{
+                let sessionCipher;
+                task.preparing=stream.encryptToStore(file,window.encryption,this.requestId(),meta,{signal:controller.signal,onSessionCipher:bytes=>{sessionCipher=bytes;},onProgress:({loaded,total})=>{
                     task.error='加密 '+Math.floor(100*loaded/Math.max(1,total))+'%';this.renderTransfers();
                 }});
                 const desc=await task.preparing;
-                if(controller.signal.aborted || desc.size>524288000 || task.state==='cancelled') {await stream.remove(desc.id);throw new Error('加密已取消或超过上限');}
+                if(controller.signal.aborted || desc.size>524288000 || task.state==='cancelled') {if(sessionCipher===undefined)await stream.remove(desc.id);throw new Error('加密已取消或超过上限');}
+                if(sessionCipher!==undefined){task.tabOnly=true;task.sessionCipher=sessionCipher;}
                 task.payload=desc;task.file=null;task.options={};task.error='';
-                task.fields={encrypted:'true',envelopeVersion:'1',room_instance:task.roomInstance,originalName:'encrypted.bin',originalType:'application/octet-stream',originalSize:String(desc.size),fileEnvelope:JSON.stringify(desc)};
+                task.fields=this.sealedFields(desc,task.roomInstance);
                 await this.saveTransfer(task);
                 if(!task.persisted)throw new Error('无法持久保存上传任务，尚未提交，请检查存储空间');
             } finally {task.preparing=null;if(task.controller===controller)task.controller=null;}
@@ -5040,6 +5133,12 @@ SecureTransferApp.prototype.forgetCurrentRoom = async function() {
         for(const task of tasks){task.state='cancelled';task.controller?.abort();task.xhr?.abort();}
         const downloads=[...(this._downloads || [])].filter(job=>job.room===room);
         for(const job of downloads)job.controller.abort();
+        // Stop active work first, then include rows from the bounded startup
+        // read. Late completions after timeout cannot enqueue anything.
+        if(this._restorePromise){
+            await this._restorePromise.catch(()=>{this._transferReadFailed=true;});
+            for(const row of this.transfers || [])if(belongs(row)&&!tasks.includes(row))tasks.push(row);
+        }
         await Promise.allSettled([this._queuePromise,this._historyPromise,...tasks.map(t=>t.preparing),...downloads.map(job=>job.done)]);
         this.stopRoomActivity();this.releaseMedia();
         const cleanup=[];
@@ -5063,7 +5162,7 @@ SecureTransferApp.prototype.forgetCurrentRoom = async function() {
         try {if(JSON.parse(sessionStorage.getItem('cipheroom-pending-create-v1') || 'null')?.room===room)sessionStorage.removeItem('cipheroom-pending-create-v1');}catch(error){localErrors.push(error);}
         try {await window.encryption.forgetRoom(room,instance);}catch(error){localErrors.push(error);}
         this.updateEncryptionStatus();this.setSyncStatus('已退出，请输入房间号或邀请链接');
-        if(localErrors.length || results.some(r=>r.status==='rejected' || r.value===false))throw new Error('已退出，但本地清理未完成，请检查存储权限');
+        if(this._transferReadFailed || localErrors.length || results.some(r=>r.status==='rejected' || r.value===false))throw new Error('已退出，但本地清理未完成，请检查存储权限');
         this.showNotification('已忘记此房间，服务器记录未删除','success');
     } finally {this._forgetting=false;}
 };

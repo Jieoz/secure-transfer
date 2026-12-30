@@ -23,22 +23,60 @@
   if(unb64(d.iv).length!==12)throw Error('Invalid manifest IV');
  }
  const aad=d=>enc.encode(JSON.stringify([d.format,d.id,d.size,d.chunkBytes,d.count]));
+ const STORAGE_WAIT=2500;
+ // Timing out a browser API does not cancel it. Only the caller may start the
+ // next operation; late handles go directly to the owning cleanup function.
+ function bounded(p,onLate){
+  return new Promise((resolve,reject)=>{
+   let expired=false;
+   const timer=setTimeout(()=>{expired=true;reject(new DOMException('Browser storage timed out','TimeoutError'));},STORAGE_WAIT);
+   p.then(value=>{
+    clearTimeout(timer);
+    if(!expired)resolve(value);
+    else if(onLate)Promise.resolve().then(()=>onLate(value)).catch(()=>{});
+   },e=>{clearTimeout(timer);reject(e);});
+  });
+ }
  function openDB(){
   if(database)return database;
-  database=new Promise((resolve,reject)=>{
-   const r=indexedDB.open(DB_NAME,1);
+  const pending=new Promise((resolve,reject)=>{
+   if(!global.indexedDB)throw new DOMException('IndexedDB unavailable','NotSupportedError');
+   const r=global.indexedDB.open(DB_NAME,1);
    r.onupgradeneeded=()=>{const db=r.result;db.createObjectStore('preparations',{keyPath:'id'});db.createObjectStore('chunks',{keyPath:['id','index']});};
-   r.onerror=()=>{database=null;reject(r.error);};r.onblocked=()=>{database=null;reject(Error('Encrypted file storage is blocked by another tab'));};
-   r.onsuccess=()=>{const db=r.result;db.onversionchange=()=>{db.close();database=null;};resolve(db);};
-  });return database;
+   r.onerror=()=>reject(r.error);r.onblocked=()=>reject(new DOMException('Encrypted file storage is blocked by another tab','InvalidStateError'));
+   r.onsuccess=()=>{const db=r.result;if(database!==pending){db.close();return;}db.onversionchange=()=>{db.close();if(database===pending)database=null;};resolve(db);};
+  });
+  database=pending;pending.catch(()=>{if(database===pending)database=null;});return pending;
  }
- async function transaction(names,mode,work){
-  const db=await openDB();return new Promise((resolve,reject)=>{
-   const tx=db.transaction(names,mode);let result,requestError;
+ async function transaction(names,mode,work,{backgroundRollback=false}={}){
+  const db=await bounded(openDB());let tx,requestError;
+  const pending=new Promise((resolve,reject)=>{
+   tx=db.transaction(names,mode);let result;
    tx.oncomplete=()=>resolve(result);tx.onabort=()=>reject(requestError||tx.error||Error('Encrypted file transaction aborted'));
    tx.onerror=e=>{requestError=e.target.error||tx.error;};
    try{result=work(tx,v=>{result=v;});}catch(e){requestError=e;tx.abort();}
   });
+  try{return await bounded(pending);}catch(e){
+   if(e.name==='TimeoutError'&&tx&&!backgroundRollback)try{tx.abort();}catch{} // already committing
+   // A delayed abort event must not turn a known duplicate into a timeout.
+   throw requestError||e;
+  }
+ }
+ async function reserve(id){
+  const token=crypto.randomUUID();let submitted=false;
+  try{
+   await transaction(['preparations'],'readwrite',tx=>{
+    tx.objectStore('preparations').add({id,status:'preparing',updated:Date.now(),token});submitted=true;
+   });
+  }catch(e){
+   // A commit may beat abort while its notification is still queued. Queue a
+   // conditional delete behind it, never deleting an older or retried task.
+   if(submitted&&e.name==='TimeoutError')transaction(['preparations'],'readwrite',tx=>{
+    const store=tx.objectStore('preparations');
+    store.get(id).onsuccess=event=>{if(event.target.result?.token===token)store.delete(id);};
+   },{backgroundRollback:true}).catch(()=>{});
+   throw e;
+  }
  }
  async function getPreparation(id){return transaction(['preparations'],'readonly',(tx,set)=>{tx.objectStore('preparations').get(id).onsuccess=e=>set(e.target.result);});}
  async function getChunk(id,index){return transaction(['chunks'],'readonly',(tx,set)=>{tx.objectStore('chunks').get([id,index]).onsuccess=e=>{const r=e.target.result;set(r&&new Uint8Array(r.bytes));};});}
@@ -57,9 +95,15 @@
   const extra=JSON.parse(JSON.stringify(extraMetadata));if(enc.encode(JSON.stringify(extra)).length>4096)throw Error('File metadata too large');
   const count=Math.max(1,Math.ceil(file.size/CHUNK));
   const descriptor={format:FORMAT,id,size,chunkBytes:CHUNK,count};
-  let begun=false,complete=false,state,key;if(activePreparations.has(id))throw Error('Preparation is already active');activePreparations.add(id);
+  let begun=false,complete=false,state,key,sessionCipher;if(activePreparations.has(id))throw Error('Preparation is already active');activePreparations.add(id);
   try{
-   await transaction(['preparations'],'readwrite',tx=>{tx.objectStore('preparations').add({id,status:'preparing',updated:Date.now()});});begun=true;
+   try{
+    await reserve(id);begun=true;
+   }catch(e){
+    cancelled(options.signal);
+    if(file.size>CHUNK||typeof options.onSessionCipher!=='function'||
+       !['QuotaExceededError','TimeoutError','SecurityError','InvalidStateError','NotSupportedError','NotAllowedError','UnknownError'].includes(e.name))throw e;
+   }
    key=sodium().crypto_secretstream_xchacha20poly1305_keygen();
    const init=sodium().crypto_secretstream_xchacha20poly1305_init_push(key);state=init.state;
    for(let index=0;index<count;index++){
@@ -70,7 +114,8 @@
     try{cipher=sodium().crypto_secretstream_xchacha20poly1305_push(state,plain,null,index===count-1?sodium().crypto_secretstream_xchacha20poly1305_TAG_FINAL:sodium().crypto_secretstream_xchacha20poly1305_TAG_MESSAGE);}
     finally{sodium().memzero(plain);}
     cancelled(options.signal);
-    await transaction(['chunks'],'readwrite',tx=>{tx.objectStore('chunks').add({id,index,bytes:cipher});});
+    if(begun)await transaction(['chunks'],'readwrite',tx=>{tx.objectStore('chunks').add({id,index,bytes:cipher});});
+    else sessionCipher=cipher;
     if(options.onProgress)options.onProgress({phase:'preparing',loaded:Math.min(file.size,(index+1)*CHUNK),total:file.size});
    }
    const manifest={key:b64(key),header:b64(init.header),plainBytes:file.size,name:String(file.name||'file'),type:String(file.type||'application/octet-stream'),extra};
@@ -79,6 +124,7 @@
    try{descriptor.iv=b64(iv);descriptor.manifest=b64(new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad(descriptor)},roomCrypto.roomKey,bytes)));}
    finally{sodium().memzero(bytes);}
    validate(descriptor);cancelled(options.signal);
+   if(!begun){options.onSessionCipher(b64(sessionCipher));return descriptor;}
    await transaction(['preparations'],'readwrite',tx=>{tx.objectStore('preparations').put({id,status:'ready',updated:Date.now(),descriptor});});
    cancelled(options.signal);complete=true;return descriptor;
   }finally{
@@ -107,19 +153,23 @@
  }
  const metadata=m=>Object.assign({},m.extra,{name:m.name,type:m.type,plainBytes:m.plainBytes});
  async function openMetadata(descriptor,roomCrypto){const m=await openManifest(descriptor,roomCrypto);try{return metadata(m);}finally{delete m.key;delete m.header;}}
- async function opfsDirectory(create){if(!navigator.storage||!navigator.storage.getDirectory)return null;const root=await navigator.storage.getDirectory();try{return await root.getDirectoryHandle(OPFS_DIR,{create});}catch(e){if(!create&&e.name==='NotFoundError')return null;throw e;}}
+ async function opfsDirectory(create){if(!navigator.storage||!navigator.storage.getDirectory)return null;const root=await bounded(navigator.storage.getDirectory());try{return await bounded(root.getDirectoryHandle(OPFS_DIR,{create}));}catch(e){if(!create&&e.name==='NotFoundError')return null;throw e;}}
  async function chooseSink(m,options){
   if(options.sink)return {sink:options.sink,result:()=>({saved:true})};
   if(options.fileHandle){const sink=await options.fileHandle.createWritable();return {sink,result:()=>({saved:true})};}
-  let directory;
-  try{directory=await opfsDirectory(true);}catch(e){if(m.plainBytes>BUFFER_LIMIT)throw Error('Temporary disk storage is unavailable; select a save location for this file',{cause:e});}
-  if(directory){
-   const name=`output-${Date.now()}-${crypto.randomUUID()}`;
-   const handle=await directory.getFileHandle(name,{create:true});let writable;
-   try{writable=await handle.createWritable();}catch(e){await directory.removeEntry(name).catch(()=>{});throw e;}
-   activeOutputs.add(name);
-   const cleanup=async()=>{activeOutputs.delete(name);await directory.removeEntry(name).catch(e=>{if(e.name!=='NotFoundError')throw e;});};
-   return {sink:{write:p=>writable.write(p),close:()=>writable.close(),async abort(e){try{await writable.abort(e);}finally{await cleanup();}}},async result(){activeOutputs.delete(name);return {file:await handle.getFile(),cleanup};}};
+  try{
+   const directory=await opfsDirectory(true);
+   if(directory){
+    const name=`output-${Date.now()}-${crypto.randomUUID()}`;
+    const cleanup=async()=>{activeOutputs.delete(name);await bounded(directory.removeEntry(name)).catch(e=>{if(e.name!=='NotFoundError')throw e;});};
+    const handle=await bounded(directory.getFileHandle(name,{create:true}),cleanup);let writable;
+    activeOutputs.add(name);
+    try{writable=await bounded(handle.createWritable(),async late=>{try{await late.abort();}finally{await cleanup();}});}
+    catch(e){cleanup().catch(()=>{});throw e;}
+    return {sink:{write:p=>writable.write(p),close:()=>writable.close(),async abort(e){try{await writable.abort(e);}finally{await cleanup();}}},async result(){activeOutputs.delete(name);return {file:await handle.getFile(),cleanup};}};
+   }
+  }catch(e){
+   if(m.plainBytes>BUFFER_LIMIT)throw Error('Temporary disk storage is unavailable; select a save location for this file',{cause:e});
   }
   if(m.plainBytes>BUFFER_LIMIT)throw Error('This browser cannot save this large decrypted file. Use a browser with disk saving; the in-memory limit is 32 MiB.');
   const parts=[];let size=0;
@@ -161,10 +211,16 @@
   const cutoff=Date.now()-AGE;
   const records=await transaction(['preparations'],'readonly',(tx,set)=>{tx.objectStore('preparations').getAll().onsuccess=e=>set(e.target.result);});
   for(const r of records){if(!activePreparations.has(r.id)&&(options.forget||r.updated<cutoff))await erase(r.id);}
-  const directory=await opfsDirectory(false);
-  if(directory)for await(const [name] of directory.entries()){
-   const match=/^output-(\d+)-[a-f0-9-]+$/.exec(name);
-   if(match&&!activeOutputs.has(name)&&(options.forget||Number(match[1])<cutoff))await directory.removeEntry(name);
+  let directory;
+  try{directory=await opfsDirectory(false);}catch(e){if(e.name==='TimeoutError'&&!options.forget)return;throw e;}
+  if(directory){
+   const entries=directory.entries();
+   for(;;){
+    const next=await bounded(entries.next());if(next.done)break;
+    const [name]=next.value;
+    const match=/^output-(\d+)-[a-f0-9-]+$/.exec(name);
+    if(match&&!activeOutputs.has(name)&&(options.forget||Number(match[1])<cutoff))await bounded(directory.removeEntry(name));
+   }
   }
  }
  global.CipheroomStream=Object.freeze({format:FORMAT,chunkBytes:CHUNK,maxWireBytes:MAX_WIRE,bufferLimit:BUFFER_LIMIT,predictWireSize:wireSize,encryptToStore,readSlice,openMetadata,download,remove,cleanup});

@@ -112,6 +112,101 @@ const root = path.resolve(__dirname, '..');
   assert.deepEqual(endings.names,['unrelated-owned-dir-entry']);assert(endings.outside&&endings.unavailable);assert(endings.predicted>524288000);assert.match(endings.capError,/limit/);assert.equal(endings.readCalled,false);
   assert.equal(external,0);
   console.log('PASS download cancel + bounded no-OPFS fallback + forget scoped cleanup + preflight wire cap');
+  const session=await page.evaluate(async()=>{
+   const S=CipheroomStream,room={roomKey:await crypto.subtle.importKey('raw',new Uint8Array(JSON.parse(sessionStorage.testKey)),{name:'AES-GCM'},false,['encrypt','decrypt'])};
+   const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('cipheroom-stream-v1');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+   const rows=()=>Promise.all(['preparations','chunks'].map(name=>new Promise((resolve,reject)=>{
+    const r=db.transaction(name).objectStore(name).count();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+   })));
+   const file=new File([new Uint8Array(S.chunkBytes).fill(91)],'one'),tiny=new File(['abc'],'tiny');
+   const calls=[],events=[],opt={onSessionCipher(x){events.push('callback');calls.push(x);},onProgress(){events.push('progress');}};
+   const prepare=(id,f=tiny,o=opt,k=room)=>S.encryptToStore(f,k,id,{},o);
+   const error=p=>p.then(()=>null,e=>e.name);
+   const normal=await prepare('normal'),collision=await error(prepare('normal'));
+   await S.readSlice(normal,0,normal.size);await S.remove('normal');
+   const add=IDBObjectStore.prototype.add;
+   IDBObjectStore.prototype.add=function(row,...rest){
+    if(this.name===(row.id==='midway'?'chunks':'preparations'))throw new DOMException('Injected quota','QuotaExceededError');
+    return add.call(this,row,...rest);
+   };
+   try{
+    const noOpt=await error(prepare('default',tiny,{})),large=await error(prepare('large',new Blob([file,'x']))),midway=await error(prepare('midway'));
+    const controller=new AbortController();
+    const cancelled=await error(prepare('cancelled',tiny,{...opt,signal:controller.signal,onProgress(){controller.abort();}}));
+    const failed=await error(prepare('failed',tiny,opt,{roomKey:{}}));events.length=0;
+    const descriptor=await prepare('one',file);events.push('returned');
+    const [encoded]=calls,wire=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    const out=await S.download(new Response(wire),descriptor,room);
+    const bytes=new Uint8Array(await out.file.arrayBuffer());await out.cleanup();
+    const before=await rows();
+    await prepare('tiny-session');
+    return {noOpt,large,midway,collision,cancelled,failed,events,calls:calls.length,before,after:await rows(),
+     shape:Object.keys(descriptor).join()===Object.keys(normal).join(),padded:btoa(atob(calls[1]))===calls[1]&&calls[1].endsWith('='),
+     roundtrip:wire.length===descriptor.size&&bytes.length===file.size&&bytes.every(b=>b===91)};
+   }finally{IDBObjectStore.prototype.add=add;db.close();}
+  });
+  assert.deepEqual(session,{noOpt:'QuotaExceededError',large:'QuotaExceededError',midway:'QuotaExceededError',collision:'ConstraintError',cancelled:'AbortError',failed:'TypeError',
+   events:['progress','callback','returned','progress','callback'],calls:2,before:[0,0],after:[0,0],shape:true,padded:true,roundtrip:true});
+  console.log('PASS opt-in session at 1 MiB + exact OPFS bytes, padded tiny, no rows, collision/cancel/failure/default exclusions');
+  const stalls=await page.evaluate(async()=>{
+   const S=CipheroomStream,room={roomKey:await crypto.subtle.importKey('raw',new Uint8Array(JSON.parse(sessionStorage.testKey)),{name:'AES-GCM'},false,['encrypt','decrypt'])};
+   const tiny=new File(['abc'],'tiny'),d=await S.encryptToStore(tiny,room,'disk'),wire=await S.readSlice(d,0,d.size);
+   const root=await navigator.storage.getDirectory(),dir=await root.getDirectoryHandle('cipheroom-stream-v1');
+   // Hold completion and abort notifications; a known collision must beat timeout.
+   const held=[],add=IDBObjectStore.prototype.add;
+   IDBObjectStore.prototype.add=function(...args){
+    const tx=this.transaction,done=tx.oncomplete,abort=tx.onabort;
+    tx.onabort=e=>held.push(()=>abort.call(tx,e));
+    tx.oncomplete=e=>held.push(()=>done.call(tx,e));return add.apply(this,args);
+   };
+   const storage=navigator.storage,getDirectory=storage.getDirectory;let opens=0,callbacks=0,release;
+   const gate=new Promise(resolve=>{release=resolve;});
+   Object.defineProperty(storage,'getDirectory',{configurable:true,value:async()=>{opens++;await gate;return root;}});
+   const opt={onSessionCipher(){callbacks++;}},start=performance.now();
+   const limit=p=>Promise.race([p.catch(e=>e.name),new Promise(r=>setTimeout(()=>r('watchdog'),5000))]);
+   const results=await Promise.all([
+    limit(S.encryptToStore(tiny,room,'slow',{},opt).then(d=>d.count)),
+    limit(S.encryptToStore(new Blob([new Uint8Array(S.chunkBytes+1)]),room,'slow-large',{},opt)),
+    limit(S.download(new Response(wire),d,room).then(x=>x.blob.text())),
+    limit(S.download(new Response(wire),JSON.parse(sessionStorage.testDesc),room).then(()=>false,e=>/disk|save/.test(e.message))),
+    limit(S.cleanup().then(()=>true)),
+    limit(S.encryptToStore(tiny,room,'disk',{},opt).then(()=>false))
+   ]);
+   const elapsed=Math.round(performance.now()-start);
+   IDBObjectStore.prototype.add=add;Object.defineProperty(storage,'getDirectory',{configurable:true,value:getDirectory});release();held.forEach(f=>f());
+   await S.readSlice(d,0,d.size);await S.remove('disk');
+   const db=await new Promise(resolve=>{const r=indexedDB.open('cipheroom-stream-v1');r.onsuccess=()=>resolve(r.result);});
+   const rows=await Promise.all(['preparations','chunks'].map(n=>new Promise(resolve=>{db.transaction(n).objectStore(n).count().onsuccess=e=>resolve(e.target.result);})));db.close();
+   const names=[];for await(const name of dir.keys())names.push(name);
+   return {results,elapsed,callbacks,held:held.length,opens,rows,names};
+  });
+  console.log('storage stall observations',stalls);
+  assert.deepEqual(stalls.results,[1,'TimeoutError','abc',true,true,'ConstraintError']);assert(stalls.elapsed<5000);
+  assert.equal(stalls.held,3);assert.equal(stalls.callbacks,1);assert.equal(stalls.opens,3);
+  assert.deepEqual(stalls.rows,[0,0]);assert.deepEqual(stalls.names,['unrelated-owned-dir-entry']);
+  assert.equal(external,0);
+  await page.reload();
+  const late=await page.evaluate(async()=>{
+   const S=CipheroomStream,room={roomKey:await crypto.subtle.importKey('raw',new Uint8Array(JSON.parse(sessionStorage.testKey)),{name:'AES-GCM'},false,['encrypt','decrypt'])};
+   const open=IDBFactory.prototype.open;let wire,denied=0;
+   IDBFactory.prototype.open=()=>{denied++;throw new DOMException('Storage denied','SecurityError');};
+   const d=await S.encryptToStore(new File(['abc'],'tiny'),room,'denied',{},{onSessionCipher(s){wire=Uint8Array.from(atob(s),c=>c.charCodeAt(0));}});
+   IDBFactory.prototype.open=open;
+   const dir=await (await navigator.storage.getDirectory()).getDirectoryHandle('cipheroom-stream-v1');
+   const proto=FileSystemDirectoryHandle.prototype,get=proto.getFileHandle,remove=proto.removeEntry;
+   let release,cleaned,created;
+   const gate=new Promise(r=>{release=r;}),removed=new Promise(r=>{cleaned=r;});
+   proto.getFileHandle=async function(...args){const h=await get.apply(this,args);created=h.name;await gate;return h;};
+   proto.removeEntry=async function(name){await remove.call(this,name);cleaned(name);};
+   try{
+    const watchdog=new Promise((_,reject)=>setTimeout(()=>reject(Error('late OPFS cleanup blocked')),5000));
+    const result=await Promise.race([S.download(new Response(wire),d,room),watchdog]);release();
+    const name=await Promise.race([removed,watchdog]);const names=[];for await(const n of dir.keys())names.push(n);
+    return {denied,bytes:await result.blob.text(),owned:name===created,names};
+   }finally{release();proto.getFileHandle=get;proto.removeEntry=remove;}
+  });
+  assert.deepEqual(late,{denied:1,bytes:'abc',owned:true,names:['unrelated-owned-dir-entry']});assert.equal(external,0);
+  console.log('PASS unavailable IDB + late OPFS handle removed, unrelated entry preserved; external requests=0');
   await context.close();
  } finally {if(browser) await browser.close();await new Promise(r=>server.close(r));}
 })().catch(e=>{console.error(e);process.exitCode=1;});

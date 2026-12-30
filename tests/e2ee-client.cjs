@@ -224,6 +224,93 @@ if(origin) test('real explicit rooms, invites, opaque upload, refresh/resume and
     }));
     await b.locator('.history-item.voice .voice-content').waitFor();
     assert.ok(await b.locator('.history-item.voice .file-bubble-size').evaluate(el=>el.textContent.includes('05')));
+    // IndexedDB may open successfully but reject even a tiny write. Keep the same
+    // encrypted task and receipt through a reload, or stop before the first POST.
+    const tabFile={name:'tab-only-name.txt',mimeType:'text/plain',buffer:Buffer.from('tab-only-body-578')};
+    markers.push(tabFile.name,tabFile.buffer.toString());
+    const tab=await peer(360);await tab.goto(full);await ready(tab);
+    const uploads=()=>requests.filter(p=>p.endsWith('/upload.php')||p.endsWith('/resumable-upload.php')).length;
+    const previous=uploads();
+    await tab.evaluate(()=>{
+      const add=IDBObjectStore.prototype.add,put=IDBObjectStore.prototype.put;
+      for(const [method,original] of [['add',add],['put',put]])IDBObjectStore.prototype[method]=function(...args){
+        if(this.transaction.db.name==='cipheroom-stream-v1'){window.denied=true;throw new DOMException('','QuotaExceededError');}
+        return original.apply(this,args);
+      };
+      const save=app.saveTransfer.bind(app);app.saveTransfer=async(t,rm)=>{
+        const result=await save(t,rm);
+        if(!rm && t.persisted && !window.halted){window.halted=true;await app.transferAction(t.id,'pause');}
+        return result;
+      };
+    });
+    await tab.setInputFiles('#fileInput',tabFile);
+    await tab.waitForFunction(()=>!app.queueRunning&&app.transfers.length===1);
+    assert.deepEqual(await tab.evaluate(()=>[window.denied,app.transfers[0].state,!!app.transfers[0].persisted]),[true,'paused',true]);
+    assert.match(await tab.innerText('#transferQueue'),/本标签页/);assert.equal(uploads(),previous);
+    const checkpoint=()=>tab.evaluate(()=>{const k=Object.keys(sessionStorage).filter(x=>x.startsWith('cipheroom:transfer:v1:'));return k.map(x=>sessionStorage[x]);});
+    const journal=await checkpoint();assert.equal(journal.length,1);assert.ok(!markers.some(m=>journal[0].includes(m)));
+    const entry=JSON.parse(journal[0]);assert.ok(entry.requestId&&entry.sessionCipher&&entry.fields.fileEnvelope);
+    await tab.reload();await ready(tab);await tab.waitForSelector('#transferQueue [data-action="resume"]');
+    // Simulate a stalled *task* database, independently of the preparation store.
+    const stallTasks=()=>{
+      if(location.protocol==='about:')return;
+      const mode=sessionStorage.getItem('fixture:stall');
+      const open=IDBFactory.prototype.open,read=IDBObjectStore.prototype.getAll;
+      if(mode==='open')IDBFactory.prototype.open=function(name,...args){
+        if(name!=='cipheroom-transfer-v1'||window.held)return open.call(this,name,...args);
+        const req={result:{close(){window.lateClosed=true;}}};window.held=()=>req.onsuccess();return req;
+      };
+      if(mode==='read')IDBObjectStore.prototype.getAll=function(...args){
+        if(this.transaction.db.name!=='cipheroom-transfer-v1'||window.held)return read.apply(this,args);
+        const key=Object.keys(sessionStorage).find(k=>k.startsWith('cipheroom:transfer:v1:'));
+        const req={result:[JSON.parse(sessionStorage.getItem(key))]};window.held=()=>req.onsuccess();return req;
+      };
+    };
+    await tab.addInitScript(stallTasks);
+    const stalledReload=async mode=>{
+      await tab.evaluate(m=>sessionStorage.setItem('fixture:stall',m),mode);
+      await tab.reload();await ready(tab);await tab.waitForFunction(()=>!!window.held);
+      const visible=await tab.locator('#transferQueue [data-action="resume"]').isVisible();
+      assert.equal(visible,true,`tab task must be actionable before stalled ${mode} completes`);
+      assert.equal(uploads(),previous);assert.deepEqual(await checkpoint(),journal);
+    };
+    await stalledReload('open');
+    await tab.waitForFunction(()=>app._transferReadFailed===true,null,{timeout:5500});
+    assert.ok(await tab.evaluate(async()=>{window.held();return window.lateClosed&&(await app.transferDatabase()).name==='cipheroom-transfer-v1';}));
+    await stalledReload('read');
+    // Forget while the read is pending, then deliver a stale completion.
+    tab.once('dialog',d=>d.accept());await tab.click('#moreMenuBtn');await tab.click('#forgetRoomBtn');
+    await tab.waitForFunction(()=>!app.currentRoom&&!app._forgetting,null,{timeout:5500});
+    await tab.evaluate(()=>window.held());
+    assert.deepEqual(await checkpoint(),[]);assert.equal(await tab.evaluate(()=>app.transfers.length),0);
+    assert.equal(uploads(),previous);
+    // Restore the original fixture, not a new request, to exercise a real send under a blocked read.
+    await tab.evaluate(row=>sessionStorage.setItem('cipheroom:transfer:v1:'+row.id,JSON.stringify(row)),entry);
+    await tab.goto('about:blank');await tab.goto(full);await ready(tab);await tab.waitForFunction(()=>!!window.held);
+    await tab.waitForSelector('#transferQueue [data-action="resume"]',{timeout:1800});
+    assert.ok(JSON.stringify(await checkpoint())===JSON.stringify(journal));
+    assert.ok(await tab.evaluate(r=>app.transfers[0].requestId===r.requestId && app.transfers[0].sessionCipher===r.sessionCipher,entry));
+    await tab.click('#transferQueue [data-action="resume"]');await save(a,tabFile.name,tabFile.buffer);
+    await tab.waitForFunction(()=>!app.queueRunning&&app.transfers[0].state==='uploaded');
+    assert.equal(uploads(),previous+1);assert.deepEqual(await checkpoint(),[]);
+    await tab.evaluate(()=>window.held());
+    assert.equal(await tab.evaluate(()=>app.transfers.length),1);
+    t.diagnostic('stalled task open/read: early resume, bounded completion, late close, scoped forget and exact receiver bytes');
+    await tab.evaluate(()=>{
+      const put=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){if(k.startsWith('cipheroom:transfer:v1:')){window.deniedTab=true;throw new DOMException('','QuotaExceededError');}return put.call(this,k,v);};
+      IDBObjectStore.prototype.add=IDBObjectStore.prototype.put=function(){throw new DOMException('','QuotaExceededError');};
+    });
+    await tab.setInputFiles('#fileInput',tabFile);
+    await tab.waitForFunction(()=>!app.queueRunning&&app.transfers.length===2);
+    assert.deepEqual(await tab.evaluate(()=>[window.deniedTab,app.transfers.at(-1).state]),[true,'failed']);
+    assert.match(await tab.innerText('#transferQueue'),/存储/);assert.equal(uploads(),previous+1);
+    await tab.setInputFiles('#fileInput',{...tabFile,buffer:Buffer.alloc(1048577)});
+    await tab.waitForFunction(()=>!app.queueRunning&&app.transfers.length===3);
+    assert.equal(await tab.evaluate(()=>app.transfers.at(-1).state),'failed');
+    assert.match(await tab.locator('.transfer-state').last().innerText(),/存储/);assert.equal(uploads(),previous+1);
+    await tab.context().close();
+    t.diagnostic('real PHP: denied IndexedDB, sealed tab-only resume, no uploads on dual denial or oversized fallback');
     const big=Buffer.alloc(35*1024*1024,0x6b);big[big.length-1]=0x39;
     // Interrupt only after the real server accepted one chunk and its cursor is in IndexedDB.
     await a.evaluate(()=>{
