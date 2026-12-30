@@ -1,0 +1,10 @@
+{
+  "name": "cipheroom-regression-tests",
+  "private": true,
+  "scripts": {
+    "test": "python3 scripts/test-all.py"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
