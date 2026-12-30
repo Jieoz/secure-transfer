@@ -12,8 +12,15 @@ $clientId = $_GET['client_id'] ?? '';
 
 validateRoom($room);
 
-// 加载房间数据
-$roomData = loadRoomData($room);
+// Read and touch the same locked snapshot; cleanup cannot delete it in between.
+$touch = withRoomLock($room, function ($locked) {
+    $locked['last_access'] = time();
+    return [$locked, $locked];
+});
+if (!$touch['success']) {
+    respond(false, null, '读取房间历史失败');
+}
+$roomData = $touch['data'];
 
 $clientBaseline = 0;
 if ($clientId && isset($roomData['clients']) && isset($roomData['clients'][$clientId])) {
@@ -24,15 +31,6 @@ if ($clientId && isset($roomData['clients']) && isset($roomData['clients'][$clie
 }
 
 $effectiveAfter = max($after, $clientBaseline);
-
-// 更新最后访问时间。失败不阻断读取，避免锁竞争把轮询打挂。
-$touch = withRoomLock($room, function ($locked) {
-    $locked['last_access'] = time();
-    return [$locked, true];
-});
-if (!$touch['success']) {
-    error_log('history touch failed for room ' . $room);
-}
 
 // 合并消息和文件，按时间排序
 $history = [];

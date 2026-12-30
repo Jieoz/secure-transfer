@@ -51,8 +51,8 @@ if ($method === 'POST') {
         respond(false, null, '缺少或无效的client_id');
     }
 
-    $roomData = loadRoomData($room);
-
+    // Serialize the entire read/modify/write with upload and lifecycle cleanup.
+    $transaction = withRoomLock($room, function ($roomData) use ($clientId, $ua, $now) {
     if (!isset($roomData['kicked']) || !is_array($roomData['kicked'])) {
         $roomData['kicked'] = [];
     }
@@ -66,7 +66,7 @@ if ($method === 'POST') {
 
     // Forced disconnect check
     if (isset($roomData['kicked'][$clientId])) {
-        respond(false, null, 'FORCE_DISCONNECT');
+        return [$roomData, ['error' => 'FORCE_DISCONNECT']];
     }
 
     if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
@@ -78,7 +78,7 @@ if ($method === 'POST') {
 
     $clientRecord['id'] = $clientId;
     $clientRecord['ua'] = $ua;
-    $clientRecord['ip'] = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $clientRecord['ip'] = $_SERVER['REMOTE_ADDR'] ?? '';
     $clientRecord['last_seen'] = $now;
 
     if (!isset($clientRecord['joined_at']) || !is_int($clientRecord['joined_at'])) {
@@ -109,14 +109,17 @@ if ($method === 'POST') {
         }
     }
 
-    saveRoomData($room, $roomData);
-
-    respond(true, [
+    return [$roomData, [
         'clients' => getPublicClients($roomData['clients']),
         'client' => getClientPublicRecord($roomData['clients'][$clientId]),
         'latest_message_id' => get_latest_item_id($roomData),
         'encryption' => $roomData['encryption']
-    ]);
+    ]];
+    });
+    if (!$transaction['success'] || isset($transaction['data']['error'])) {
+        respond(false, null, $transaction['error'] ?? ($transaction['data']['error'] ?? '保存客户端失败'));
+    }
+    respond(true, $transaction['data']);
 } elseif ($method === 'GET') {
     $room = $_GET['room'] ?? '';
     validateRoom($room);

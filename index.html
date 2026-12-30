@@ -1,144 +1,99 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#0e1412">
-    <title>密链 Cipheroom · 临时加密传输</title>
-    <link rel="stylesheet" href="ui.css?v=44">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f0e8">
+  <meta name="color-scheme" content="light dark">
+  <title>密链 Cipheroom · 临时传输工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23865332'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h14' stroke='%23fffaf1' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/cipheroom-20261230-v6/ui.css">
 </head>
-<body class="im">
-    <div id="app">
-        <header class="header">
-            <div class="header-content">
-                <div class="chat-identity" aria-label="产品">
-                    <span class="brand-mark chat-avatar" aria-hidden="true">
-                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 5 6v5c0 4.4 2.8 8.3 7 9.5 4.2-1.2 7-5.1 7-9.5V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
-                    </span>
-                    <div class="product-title-block">
-                        <div class="product-name">密链</div>
-                        <div class="product-tagline">Cipheroom</div>
-                    </div>
-                </div>
-
-                <div class="header-actions chat-actions">
-                    <div class="room-key" aria-label="房间号">
-                        <label class="room-key-label" for="roomIdInput">房间号</label>
-                        <input type="text" id="roomIdInput" class="room-id-input chat-title-input" placeholder="6 位数字或自定义" maxlength="20" autocomplete="off" spellcheck="false" aria-label="当前房间">
-                    </div>
-                    <div class="room-buttons chat-room-actions" aria-label="房间操作">
-                        <span id="currentRoomBadge" class="room-badge" style="display:none;"></span>
-                        <button id="joinRoomBtn" class="btn btn-primary" type="button">进入</button>
-                        <button id="copyRoomBtn" class="btn btn-secondary" type="button">复制链接</button>
-                    </div>
-                    <div class="more-wrap">
-                        <button id="moreMenuBtn" class="btn btn-ghost" type="button" aria-haspopup="true">更多</button>
-                        <div id="moreMenu" class="more-menu" style="display:none;">
-                            <button id="joinRoomMenuBtn" class="more-item" type="button">进入房间</button>
-                            <button id="copyRoomMenuBtn" class="more-item" type="button">复制房间链接</button>
-                            <button id="themeToggle" class="more-item" type="button">
-                                <svg class="icon theme-light" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="4"/></svg>
-                                <svg class="icon theme-dark" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><path d="M17.8 4.1 15.2 6l.9 3.1-2.6-1.8-2.6 1.8.9-3.1L9.2 4.1 12.4 4 13.5 1l1.1 3 3.2.1Z"/></svg>
-                                切换主题
-                            </button>
-                            <button id="systemThemeBtn" class="more-item" type="button">跟随系统外观：未启用</button>
-                            <button id="refreshBtn" class="more-item" type="button">刷新</button>
-                            <button id="clearRoomBtn" class="more-item danger" type="button">清空房间</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <div class="header-meta">
-                <span class="status-pill"><span class="status-dot"></span>房间加密</span>
-                <span class="status-pill muted">1 小时无活动后自动清理</span>
-                <span class="stats-mini" aria-label="房间用量">
-                    <span class="stat-mini" title="消息数"><span id="messageCount">0</span> 条消息</span>
-                    <span class="stat-mini" title="文件数"><span id="fileCount">0</span> 个文件</span>
-                    <span class="stat-mini" title="总大小"><span id="totalSize">0 B</span></span>
-                </span>
-            </div>
-        </header>
-
-        <div id="infoBanner" class="info-banner">
-            <span>这个房间是临时的。离开太久后，消息和文件会被永久删除。</span>
-            <button id="dismissBanner" class="dismiss-btn" type="button" title="关闭提示">知道了</button>
+<body class="workspace">
+  <a class="skip-link" href="#messageInput">跳到输入区</a>
+  <div id="app">
+    <header class="header">
+      <div class="header-content">
+        <div class="brand" aria-label="密链 Cipheroom">
+          <span class="brand-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h10m-3-3 3 3-3 3M20 17H10m3-3-3 3 3 3M5 13v5h2M19 11V6h-2"/></svg></span>
+          <h1>密链 <span translate="no">Cipheroom</span></h1>
+          <span class="brand-caption">临时传输工作台</span>
         </div>
-
-        <main class="main">
-            <div class="content-wrapper responsive-layout">
-                <section id="historyPanel" class="history-panel panel">
-                    <div class="history-header">
-                        <h2 class="panel-title">传输记录</h2>
-                    </div>
-                    <div id="historyList" class="history-list"></div>
-                </section>
-
-                <aside class="sidebar upload-panel-wrapper">
-                    <div class="upload-panel panel">
-                        <h2 class="panel-title">放入文件</h2>
-                        <div id="uploadArea" class="upload-area">
-                            <p class="upload-text">点击或拖到这里</p>
-                            <p class="upload-hint">单个最大 500MB，房间里的人都能下载</p>
-                            <input type="file" id="fileInput" multiple hidden>
-                        </div>
-                        <div id="uploadProgress" class="upload-progress" style="display:none;">
-                            <div class="progress-info">
-                                <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
-                                <span id="progressText">0%</span>
-                                <button id="cancelUploadBtn" class="btn btn-ghost" type="button" title="取消上传">取消</button>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="clients-panel panel">
-                        <h2 class="panel-title">这个房间里</h2>
-                        <div id="clientsList" class="clients-list">还没有别人进来</div>
-                    </div>
-                </aside>
+        <div class="header-actions">
+          <div class="room-key">
+            <label for="roomIdInput">房间</label>
+            <input id="roomIdInput" name="room" type="text" placeholder="房间号…" maxlength="20" autocomplete="off" spellcheck="false" aria-label="当前房间">
+          </div>
+          <span id="currentRoomBadge" style="display:none"></span>
+          <button id="joinRoomBtn" class="btn btn-quiet" type="button">进入</button>
+          <button id="copyRoomBtn" class="btn btn-primary" type="button">复制链接</button>
+        </div>
+        <div class="header-tools">
+          <button id="shareRoomBtn" class="btn btn-quiet" type="button">分享房间</button>
+          <button id="roomToolsBtn" class="btn btn-quiet mobile-tools" type="button" aria-controls="roomTools" aria-expanded="false">房间工具</button>
+          <div class="more-wrap">
+            <button id="moreMenuBtn" class="btn btn-quiet" type="button" aria-expanded="false" aria-controls="moreMenu">更多</button>
+            <div id="moreMenu" class="more-menu" style="display:none" aria-label="更多操作">
+              <p class="menu-label">外观与房间</p>
+              <button id="themeToggle" class="more-item" type="button"><svg class="icon theme-light" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg><svg class="icon theme-dark" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M20 15a9 9 0 0 1-11-11A9 9 0 1 0 20 15Z"/></svg>切换主题</button>
+              <button id="systemThemeBtn" class="more-item" type="button">跟随系统外观：已启用</button>
+              <button id="refreshBtn" class="more-item" type="button">刷新传输记录</button>
+              <button id="clearRoomBtn" class="more-item danger" type="button" aria-describedby="clearScope">清空房间</button>
+              <p id="clearScope" class="menu-note">清空所有设备的文字、文件和语音；不会删除已下载的文件。</p>
             </div>
-        </main>
-
+          </div>
+        </div>
+      </div>
+    </header>
+    <main class="main" aria-label="临时传输工作台">
+      <section id="historyPanel" class="history-panel" aria-labelledby="historyTitle">
+        <div class="history-header">
+          <div><h2 id="historyTitle">传输记录</h2><span class="workspace-caption">放入内容，在另一台设备取走</span></div>
+          <button id="roomExpiryBtn" class="btn btn-quiet room-note" type="button" aria-controls="roomDetails"><span id="roomExpiryText">查看存放期限</span></button>
+        </div>
+        <div class="history-stage">
+          <div id="historyList" class="history-list" role="log" aria-label="房间传输记录" aria-live="polite" tabindex="0"></div>
+          <div id="emptyGuide" class="empty-guide">
+            <span class="eyebrow">这个房间还没有内容</span>
+            <h3>把要传的，放在这里。</h3>
+            <p>添加文件或写一段文字，再把房间链接<br class="desktop-break">发给另一台设备。</p>
+            <div class="empty-actions"><button class="btn btn-primary" type="button" data-add-files>选择文件</button><button class="btn btn-secondary" type="button" data-copy-room>复制房间链接</button></div>
+            <span class="empty-footnote">单个文件最大 500 MB</span>
+          </div>
+          <button id="scrollLatestBtn" class="scroll-bottom-btn" type="button" hidden>↓ 回到最新</button>
+        </div>
         <div class="composer-bar">
-            <div class="composer message-input-panel panel">
-                <div class="input-group">
-                    <div class="textarea-container">
-                        <textarea id="messageInput" placeholder="写一条要留在这个房间里的话" maxlength="5000" rows="1" title="Enter 发送 · Shift+Enter 换行"></textarea>
-                    </div>
-                    <div class="button-container">
-                        <button id="pasteBtn" class="btn btn-secondary paste-btn" type="button" title="粘贴"><span>粘贴</span></button>
-                        <button id="voiceRecordBtn" class="btn btn-secondary voice-btn" type="button" title="语音"><span>语音</span></button>
-                        <button id="encryptionBtn" class="btn btn-secondary encryption-btn" type="button" title="切换加密状态">
-                            <svg id="encryptionIcon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
-                            <span id="encryptionText">加密</span>
-                        </button>
-                        <button id="sendBtn" class="btn btn-primary" type="button" title="发送"><span>发送</span></button>
-                    </div>
-                </div>
-                <div id="voiceIndicator" class="voice-indicator" style="display:none;">
-                    <span class="voice-dot"></span>
-                    <span id="voiceTimer">00:00</span>
-                    <button type="button" id="cancelVoiceBtn" class="btn-link">取消</button>
-                </div>
+          <div id="uploadProgress" class="upload-progress" style="display:none" aria-live="polite">
+            <div class="progress-info"><span class="upload-label">正在上传</span><div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div><span id="progressText">0%</span><button id="cancelUploadBtn" class="btn btn-quiet" type="button">取消上传</button></div>
+          </div>
+          <div class="composer message-input-panel">
+            <div class="input-group"><label class="sr-only" for="messageInput">要传输的文字</label><textarea id="messageInput" name="message" placeholder="写下或粘贴要传的内容…" maxlength="5000" rows="1" title="Enter 发送 · Shift+Enter 换行"></textarea><button id="sendBtn" class="btn btn-primary" type="button">发送</button></div>
+            <div class="button-container">
+              <button id="uploadArea" class="btn btn-secondary upload-area" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 5v14M5 12h14"/></svg><span>添加文件</span></button>
+              <input id="fileInput" name="file" type="file" multiple hidden>
+              <button id="pasteBtn" class="btn btn-quiet" type="button">粘贴</button>
+              <button id="voiceRecordBtn" class="btn btn-quiet voice-btn" type="button" title="录制语音">语音</button>
+              <button id="encryptionBtn" class="btn btn-quiet encryption-btn" type="button" title="切换加密状态"><svg id="encryptionIcon" class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3"/></svg><span id="encryptionText">加密</span></button>
+              <span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span>
             </div>
+            <div id="voiceIndicator" class="voice-indicator" style="display:none"><span class="voice-dot" aria-hidden="true"></span><span>录音中</span><span id="voiceTimer">00:00</span><button id="cancelVoiceBtn" class="btn btn-quiet" type="button">取消录音</button></div>
+          </div>
         </div>
-
-        <div id="modal" class="modal" style="display:none;">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h3 id="modalTitle">标题</h3>
-                    <button id="modalClose" class="btn btn-ghost" type="button" title="关闭">关闭</button>
-                </div>
-                <div id="modalBody" class="modal-body"></div>
-            </div>
-        </div>
-    </div>
-    <script src="enhanced-ui.js?v=5"></script>
-    <script src="crypto.js"></script>
-    <script src="app.js?v=7"></script>
-    <script src="ui-polish.js?v=9"></script>
-    <script src="im-ui.js?v=7"></script>
-    <script src="im-icons.js?v=5"></script>
+      </section>
+      <div id="roomTools" class="sidebar" role="complementary" aria-labelledby="toolsTitle">
+        <div class="sidebar-heading"><h2 id="toolsTitle">房间工具</h2><button id="closeToolsBtn" class="btn btn-quiet mobile-tools" type="button">关闭</button></div>
+        <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>放入内容<small>文件、文字或语音</small></p></div><div><span>02</span><p>分享房间<small>把顶栏链接发给另一台设备</small></p></div><div><span>03</span><p>打开取走<small>进入同一房间，复制或下载</small></p></div></section>
+        <section class="clients-panel" aria-labelledby="clientsTitle"><h3 id="clientsTitle">在线设备</h3><div id="clientsList" class="clients-list">正在查找设备…</div></section>
+        <details id="roomDetails" class="room-details"><summary>房间用量与存放期限</summary><dl class="stats"><div><dt>文字</dt><dd><span id="messageCount">0</span> 条</dd></div><div><dt>文件</dt><dd><span id="fileCount">0</span> 个</dd></div><div><dt>总大小</dt><dd id="totalSize">0 B</dd></div></dl><section class="retention-info" aria-label="存放期限"><p id="retentionRule">正在读取存放期限…</p><p id="retentionExpiry" aria-live="polite"></p><p>打开房间及后续活动会延后预计到期时间。达到无活动期限后，内容等待后续请求触发清理，不保证到秒删除。重要内容请及时保存。</p><button id="refreshRetentionBtn" class="btn btn-quiet" type="button">更新期限</button></section><div id="infoBanner" class="info-banner"><p>清空房间会移除所有设备的文字、文件和语音；不会删除已经下载到设备的文件。</p><button id="dismissBanner" class="btn btn-quiet" type="button">知道了</button></div></details>
+        <p class="sidebar-footnote">仅向你信任的人分享房间链接。<br>加密状态可在输入区查看和切换。</p>
+      </div>
+    </main>
+  </div>
+  <button id="toolsScrim" class="tools-scrim" type="button" tabindex="-1" aria-label="关闭房间工具" hidden></button>
+  <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" style="display:none"><div class="modal-content" tabindex="-1"><div class="modal-header"><h2 id="modalTitle">提示</h2><button id="modalClose" class="btn btn-quiet" type="button">关闭</button></div><div id="modalBody" class="modal-body"></div></div></div>
+  <script src="crypto.js"></script>
+  <script src="assets/cipheroom-20261230-v6/app.js"></script>
+  <script src="assets/cipheroom-20261230-v6/qrcode.js"></script>
+  <script src="assets/cipheroom-20261230-v6/workspace-ui.js"></script>
 </body>
 </html>

@@ -37,6 +37,8 @@ $result = withRoomLock($room, function ($roomData) use ($actorId) {
     $cleared = [
         'messages' => [],
         'files' => [],
+        // Preserve the old maximum before discarding history under this room lock.
+        'item_sequence' => nextItemId($roomData) - 1,
         'created' => $roomData['created'] ?? $clearTime,
         'last_access' => $clearTime,
         'last_clear' => $clearTime,

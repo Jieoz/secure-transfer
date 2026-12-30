@@ -1,0 +1,5314 @@
+// 应用程序逻辑
+
+class SecureTransferApp {
+
+    constructor() {
+
+        this.currentRoom = null;
+
+        this.pollInterval = null;
+
+        this.lastMessageId = 0;
+
+        this.lastClearId = null;  // 清空检查ID缓存
+
+        this.isUploading = false;
+
+        this.currentUpload = null;  // 存储当前上传的XMLHttpRequest
+
+        this.apiBasePath = '/api/'; // 默认API路径，将在init中更新
+
+        this.voiceSupported = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+
+        this.voiceRecorder = null;
+
+        this.voiceStream = null;
+
+        this.voiceChunks = [];
+
+        this.currentEncryption = { enabled: false, key: null };
+
+        this.voiceRecordingStart = null;
+
+        this.voiceRecordingTimer = null;
+
+        this.voiceSendOnStop = false;
+
+        this.voiceCache = new Map();
+
+        this.voiceElements = {};
+
+        this.clientJoinBaseline = 0;
+
+        this.clientHeartbeatTimer = null;
+
+        this.clientsRefreshTimer = null;
+
+        // Server time calibration (seconds): serverTimestamp - clientNow
+        this.serverTimeDeltaSec = 0;
+        // Local ticker for updating client durations without extra network
+        this.clientsTickerTimer = null;
+
+        // Auto-scroll state: only scroll to bottom when appropriate
+        this._autoScroll = true;
+        this._justSent = false;
+
+
+
+        this.init();
+
+    }
+
+
+
+    // 动态检测API基础路径 - 增强版本
+
+    async detectApiPath() {
+
+        const path = window.location.pathname;
+
+        console.log('检测API路径 - 当前路径:', path);
+
+
+
+        const possiblePaths = [];
+
+
+
+        // 如果当前路径包含子目录（如 /ts/），添加子目录API路径
+
+        if (path !== '/' && path !== '/index.html') {
+
+            const pathParts = path.split('/').filter(part => part);
+
+            console.log('路径部分:', pathParts);
+
+            if (pathParts.length > 0) {
+
+                const baseDir = pathParts[0];
+
+                possiblePaths.push(`/${baseDir}/api/`);
+
+            }
+
+        }
+
+
+
+        // 添加默认路径
+
+        possiblePaths.push('/api/');
+
+
+
+        // 测试每个可能的路径
+
+        for (const testPath of possiblePaths) {
+
+            console.log('测试API路径:', testPath);
+
+            try {
+
+                const response = await fetch(testPath + 'server-info.php', { method: 'HEAD' });
+
+                if (response.ok || response.status === 405) { // 405 = Method Not Allowed，说明文件存在
+
+                    console.log('找到有效的API路径:', testPath);
+
+                    return testPath;
+
+                }
+
+            } catch (e) {
+
+                console.log('路径测试失败:', testPath, e.message);
+
+            }
+
+        }
+
+
+
+        // 如果所有测试都失败，使用默认路径
+
+        console.log('使用默认API路径: /api/');
+
+        return '/api/';
+
+    }
+
+
+
+    // 初始化API路径
+
+    async initApiPath() {
+
+        this.apiBasePath = await this.detectApiPath();
+
+        console.log('最终API路径:', this.apiBasePath);
+
+    }
+
+
+
+    // 构建API URL
+
+    getApiUrl(endpoint) {
+
+        return this.apiBasePath + endpoint;
+
+    }
+
+
+
+    async init() {
+
+        // 首先初始化API路径
+
+        if (this.initApiPathV2) {
+
+            await this.initApiPathV2();
+
+        } else {
+
+            await this.initApiPath();
+
+        }
+
+
+
+        // 初始化房间和密钥
+
+        const roomInfo = await window.encryption.initializeRoom();
+
+        this.currentRoom = roomInfo.roomId;
+
+        await this.initializeClientSession();
+
+        // 更新UI
+
+        this.updateRoomInfo();
+        this.updateRoomBadge && this.updateRoomBadge();
+
+        this.updateEncryptionStatus();
+
+        this.initializeTheme();
+
+        this.bindEvents();
+        await this.restoreTransfers();
+        window.addEventListener('pagehide', () => this.releaseMedia());
+
+        try {
+            if (this.currentRoom) {
+                this.showNotification(`已进入房间 ${this.currentRoom}`, 'info');
+            }
+        } catch (_) {}
+
+
+
+        // 加载初始历史记录
+
+        await this.loadHistory(true);
+        
+
+
+        // 开始轮询消息
+
+        this.startPolling();
+
+
+
+        // 检查服务器配置（静默默认）
+
+        this.checkServerConfig();
+
+        // Page/network lifecycle optimizations for cross-device use
+        if (this.setupLifecycleHandlers) {
+            this.setupLifecycleHandlers();
+        }
+
+        // Ensure room badge is visible after init
+        if (this.updateRoomBadge) this.updateRoomBadge();
+
+        // 如房间存在但未携带密钥，提示导入密钥
+
+        try {
+
+            this.startClientHeartbeat();
+
+            this.refreshClientsPeriodically();
+
+            this.loadClients();
+
+        } catch (_) {}
+
+    }
+
+
+
+    // 检查服务器配置
+
+    async checkServerConfig() {
+
+        try {
+
+            const response = await fetch(this.getApiUrl('server-info.php'));
+
+            if (!response.ok) {
+
+                console.warn('服务器信息接口不可用');
+
+                return;
+
+            }
+
+            const config = await response.json();
+
+            // Calibrate server time delta if timestamp provided
+            if (config && typeof config.timestamp === 'number') {
+                try {
+                    const clientNowSec = Math.floor(Date.now() / 1000);
+                    this.serverTimeDeltaSec = (config.timestamp || 0) - clientNowSec;
+                } catch (_) { /* ignore */ }
+            }
+
+
+
+            if (config.status === 'NEEDS_CONFIGURATION') {
+
+                console.warn('服务器配置需要调整:', config.recommendations);
+
+                // 只在需要配置时显示提示
+
+                if (config.recommendations.length > 0) {
+
+                    const msg = '检测到服务器配置问题，可能影响文件上传。请查看控制台或联系管理员。';
+
+                    this.showNotification(msg, 'warning');
+
+                }
+
+            }
+
+        } catch (error) {
+
+            console.warn('无法获取服务器配置:', error);
+
+        }
+
+    }
+
+
+
+    // 更新房间信息显示
+
+    updateRoomInfo() {
+
+        const roomInput = document.getElementById('roomIdInput');
+
+        if (roomInput && this.currentRoom) {
+
+            roomInput.value = this.currentRoom;
+
+            roomInput.placeholder = '当前房间: ' + this.currentRoom;
+
+        }
+
+        // Keep the header badge in sync
+        if (this.updateRoomBadge) this.updateRoomBadge();
+
+    }
+
+
+
+    // 加入/创建房间
+
+    async joinOrCreateRoom() {
+
+        const inputValue = document.getElementById('roomIdInput').value.trim();
+
+
+
+        if (!inputValue) {
+
+            // 输入为空，创建新房间
+
+            return this.createNewRoom();
+
+        }
+
+
+
+        try {
+
+            let roomId;
+
+
+
+            // 检查是否为完整链接
+
+            if (inputValue.includes('room=')) {
+
+                const url = new URL(inputValue, window.location.href);
+
+                // URL 跳转：如果输入的是包含 room 的链接，直接跳转过去
+
+                roomId = url.searchParams.get('room');
+
+                // 解析链接片段中的 key（#key=...），并导入到本地
+
+                try {
+
+                    const hashParams = new URLSearchParams((url.hash || '').replace(/^#/, ''));
+
+                    const keyFromLink = hashParams.get('key');
+
+                    if (keyFromLink) {
+
+                        const keyB64 = decodeURIComponent(keyFromLink);
+
+                        await window.encryption.importRoomKey(keyB64, { roomId: roomId });
+
+                    }
+
+                } catch (_) { /* ignore */ }
+
+            } else {
+
+                // 直接作为房间代码
+
+                roomId = inputValue;
+
+            }
+
+
+
+            if (!roomId) {
+
+                this.showNotification('无效的房间号或链接', 'error');
+
+                return;
+
+            }
+
+
+
+            // 验证房间格式：PIN码
+
+            if (!/^\d{6}$/.test(roomId) &&                      // 6位数字PIN
+
+                !/^[a-zA-Z0-9]{3,12}$/.test(roomId) &&          // 简化的自定义房间号
+
+                !/^[a-zA-Z]+-[a-f0-9]{6}$/.test(roomId) &&      // 旧版本格式
+
+                !/^[a-f0-9]{16}$/.test(roomId)) {               // 最旧版本格式
+
+                this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
+
+                return;
+
+            }
+
+
+
+            // 停止当前轮询
+
+            this.stopPolling();
+
+
+
+            // 切换到新房间
+
+            this.currentRoom = roomId;
+
+            this.lastMessageId = 0;
+
+            this.lastClearId = null;
+            
+            // 清空自己消息ID记录
+            if (this._ownMessageIds) {
+                this._ownMessageIds.clear();
+            }
+
+            if (this.voiceCache) {
+
+                this.voiceCache.clear();
+
+            }
+
+
+
+            // 重新初始化加密
+
+            await window.encryption.initializeRoom(roomId);
+
+            await this.initializeClientSession();
+
+            // 更新URL和UI
+
+            this.updateURL();
+
+            this.updateRoomInfo();
+            this.updateRoomBadge && this.updateRoomBadge();
+
+            this.updateEncryptionStatus();
+
+    
+
+            // 清空历史记录显示
+
+            this.clearHistoryDisplay();
+
+
+
+            // 重新开始轮询和加载历史
+
+            await this.loadHistory(true);
+
+            this.startPolling();
+
+
+
+            this.showNotification(`已加入房间 ${roomId}`, 'success');
+
+
+
+        } catch (error) {
+
+            console.error('加入房间失败:', error);
+
+            this.showNotification('加入房间失败：' + (error && error.message ? error.message : error), 'error');
+
+        }
+
+    }
+
+
+
+    // 创建新房间
+
+    async createNewRoom() {
+
+        try {
+
+            // 停止当前轮询
+
+            this.stopPolling();
+
+
+
+            // 生成6位PIN码
+
+            const roomId = Math.floor(100000 + Math.random() * 900000).toString();
+
+
+
+            this.currentRoom = roomId;
+
+            this.lastMessageId = 0;
+
+            this.lastClearId = null;
+            
+            // 清空自己消息ID记录
+            if (this._ownMessageIds) {
+                this._ownMessageIds.clear();
+            }
+
+            if (this.voiceCache) {
+
+                this.voiceCache.clear();
+
+            }
+
+
+
+            // 重新初始化加密
+
+            await window.encryption.initializeRoom(roomId);
+
+            await this.initializeClientSession();
+
+            // 更新URL和UI
+
+            this.updateURL();
+
+            this.updateRoomInfo();
+            
+            this.updateEncryptionStatus();
+            this.updateRoomBadge && this.updateRoomBadge();
+
+
+
+            // 清空历史记录显示
+
+            this.clearHistoryDisplay();
+
+
+
+            // 重新开始轮询和加载历史
+
+            await this.loadHistory(true);
+
+            this.startPolling();
+
+
+
+            this.showNotification(`已创建新房间 ${roomId}`, 'success');
+
+
+
+        } catch (error) {
+
+            console.error('创建房间失败:', error);
+
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+        }
+
+    }
+
+
+
+    // 更新URL
+
+    updateURL() {
+
+        if (!this.currentRoom) {
+            return 0;
+        }
+
+        const newUrl = new URL(window.location.href);
+        newUrl.searchParams.set('room', this.currentRoom);
+        window.history.replaceState({}, '', newUrl);
+
+    }
+
+
+
+    // 复制房间链接
+
+    copyRoomLink() {
+
+        if (!this.currentRoom) {
+
+            this.showNotification('操作失败: 当前没有房间', 'error');
+
+            return;
+
+        }
+
+
+
+        const link = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(this.currentRoom)}`;
+
+        this.copyTextToClipboard(link);
+
+    }
+
+
+
+    fallbackCopyText(text) {
+
+        const textArea = document.createElement('textarea');
+
+        textArea.value = text;
+
+        textArea.style.position = 'fixed';
+
+        textArea.style.left = '-999999px';
+
+        textArea.style.top = '-999999px';
+
+        document.body.appendChild(textArea);
+
+        textArea.focus();
+
+        textArea.select();
+
+
+
+        try {
+
+            document.execCommand('copy');
+
+            this.showNotification('房间链接已复制到剪贴板', 'success');
+
+        } catch (error) {
+
+            console.error('降级复制也失败:', error);
+
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+        }
+
+
+
+        document.body.removeChild(textArea);
+
+    }
+
+
+
+    // 更新加密状态显示
+
+    updateEncryptionStatus() {
+
+        const encryptionBtn = document.getElementById('encryptionBtn');
+        const encryptionIcon = document.getElementById('encryptionIcon');
+        const encryptionText = document.getElementById('encryptionText');
+
+        if (!encryptionBtn || !encryptionIcon || !encryptionText) {
+            return;
+        }
+
+        const encryption = window.encryption;
+        const lockedIconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
+        const unlockedIconMarkup = '<path d="M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10A2,2 0 0,1 6,8H15V6A3,3 0 0,0 12,3A3,3 0 0,0 9,6H7A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,17A2,2 0 0,0 14,15A2,2 0 0,0 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17Z"/>';
+
+        // 移除所有状态类
+        encryptionBtn.classList.remove('enabled', 'disabled');
+
+        if (!encryption || !encryption.isSupported) {
+            encryptionIcon.innerHTML = unlockedIconMarkup;
+            encryptionText.textContent = '不可用';
+            encryptionBtn.classList.add('disabled');
+            encryptionBtn.disabled = true;
+            encryptionBtn.title = '当前环境不支持加密';
+            return;
+        }
+
+        if (encryption.roomKey) {
+            encryptionIcon.innerHTML = lockedIconMarkup;
+            encryptionText.textContent = '已加密';
+            encryptionBtn.classList.add('enabled');
+            encryptionBtn.disabled = false;
+            encryptionBtn.title = '房间加密已启用，点击切换';
+        } else {
+            encryptionIcon.innerHTML = unlockedIconMarkup;
+            encryptionText.textContent = '未加密';
+            encryptionBtn.classList.add('disabled');
+            encryptionBtn.disabled = false;
+            encryptionBtn.title = '未加密模式，点击启用加密';
+        }
+
+    }
+
+
+
+    // 主题初始化
+
+    initializeTheme() {
+
+        const savedTheme = localStorage.getItem('theme') || 'auto';
+
+        this.applyTheme(savedTheme);
+
+    }
+
+
+
+    // 应用主题
+
+    applyTheme(theme) {
+
+        const html = document.documentElement;
+
+        const themeToggle = document.getElementById('themeToggle');
+
+        const lightIcon = themeToggle ? themeToggle.querySelector('.theme-light') : null;
+
+        const darkIcon = themeToggle ? themeToggle.querySelector('.theme-dark') : null;
+
+
+
+        let actualTheme = theme;
+
+
+
+        if (theme === 'auto') {
+
+            // 跟随系统主题
+
+            actualTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+
+        }
+
+
+
+        if (actualTheme === 'dark') {
+
+            html.setAttribute('data-theme', 'dark');
+
+            if (lightIcon) lightIcon.style.display = 'none';
+
+            if (darkIcon) darkIcon.style.display = 'block';
+
+        } else {
+
+            html.setAttribute('data-theme', 'light');
+
+            if (lightIcon) lightIcon.style.display = 'block';
+
+            if (darkIcon) darkIcon.style.display = 'none';
+
+        }
+
+
+
+        localStorage.setItem('theme', theme);
+
+    }
+
+
+
+    // 切换主题
+
+    toggleTheme() {
+
+        const effectiveTheme = document.documentElement.getAttribute('data-theme');
+        // Toggle what is visible; following the system is a separate control.
+        this.applyTheme(effectiveTheme === 'dark' ? 'light' : 'dark');
+
+    }
+
+
+
+    // 绑定事件
+
+    bindEvents() {
+
+        // 发送消息
+
+        const _sendBtn = document.getElementById('sendBtn');
+        if (_sendBtn) {
+            _sendBtn.addEventListener('click', () => this.sendMessage());
+        }
+
+        const _msgInput = document.getElementById('messageInput');
+        if (_msgInput) {
+            let composing = false;
+            let compositionEndedAt = -Infinity;
+            let nativeImeKeyStamp = -Infinity;
+            _msgInput.addEventListener('compositionstart', () => { composing = true; });
+            _msgInput.addEventListener('compositionend', e => { composing = false; compositionEndedAt = e.timeStamp; });
+            _msgInput.addEventListener('blur', () => { composing = false; compositionEndedAt = nativeImeKeyStamp = -Infinity; });
+            _msgInput.addEventListener('keydown', (e) => {
+                // Some IMEs report Enter before compositionend; older engines use 229.
+                if (e.keyCode === 229 || e.which === 229) {
+                    if (e.isTrusted) nativeImeKeyStamp = e.timeStamp;
+                    return;
+                }
+                if (composing || e.isComposing) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    // Android can emit confirmation Enter after compositionend and
+                    // native 229, with slightly different event timestamps. Match only
+                    // that trusted native burst; ordinary desktop Enter stays immediate.
+                    const nativeConfirmation = e.isTrusted && e.timeStamp >= nativeImeKeyStamp &&
+                        e.timeStamp - nativeImeKeyStamp <= 16 && e.timeStamp - compositionEndedAt <= 50;
+                    if (e.timeStamp < compositionEndedAt || nativeConfirmation) {
+                        nativeImeKeyStamp = -Infinity;
+                        return;
+                    }
+                    e.preventDefault();
+                    this.sendMessage();
+                }
+                nativeImeKeyStamp = -Infinity;
+            });
+        }
+
+
+
+        // 粘贴按钮 - 由 enhanced-ui.js 处理，避免重复绑定
+
+        // 加密按钮
+        const _encryptionBtn = document.getElementById('encryptionBtn');
+        if (_encryptionBtn) {
+            _encryptionBtn.addEventListener('click', () => this.toggleE2EE());
+        }
+
+
+
+        // 文件上传
+
+        const _uploadArea = document.getElementById('uploadArea');
+        const _fileInput = document.getElementById('fileInput');
+        if (_uploadArea) {
+            _uploadArea.addEventListener('click', () => {
+                if (_fileInput) {
+                    _fileInput.click();
+                }
+            });
+        }
+
+
+
+        if (_uploadArea) {
+            _uploadArea.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.add('dragover');
+            });
+        }
+
+
+
+        if (_uploadArea) {
+            _uploadArea.addEventListener('dragleave', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.remove('dragover');
+            });
+        }
+
+
+
+        if (_uploadArea) {
+            _uploadArea.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.classList.remove('dragover');
+                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    this.handleFileSelect({ target: { files: e.dataTransfer.files } });
+                }
+            });
+        }
+
+
+
+        if (_fileInput) {
+            _fileInput.addEventListener('change', (e) => this.handleFileSelect(e));
+        }
+
+        const _cancelUpload = document.getElementById('cancelUploadBtn');
+        if (_cancelUpload) {
+            _cancelUpload.addEventListener('click', () => this.cancelUpload());
+        }
+
+        // History scroll behavior and dblclick-to-copy
+        const _historyList = document.getElementById('historyList');
+        if (_historyList) {
+            const updateAutoScroll = () => {
+                const nearBottom = (_historyList.scrollTop + _historyList.clientHeight) >= (_historyList.scrollHeight - 40);
+                this._autoScroll = nearBottom;
+                if (nearBottom && typeof this.hideNewMsgToast === 'function') this.hideNewMsgToast();
+            };
+            updateAutoScroll();
+            _historyList.addEventListener('scroll', updateAutoScroll);
+
+            _historyList.addEventListener('dblclick', async (e) => {
+                try {
+                    const itemEl = e.target.closest('.history-item');
+                    if (!itemEl) return;
+                    const textEl = itemEl.querySelector('.message-content');
+                    if (!textEl) return;
+                    const text = itemEl._rawMessage;
+                    if (!text) return;
+                    const ok = await this.copyToClipboard(text);
+                    this.showNotification(ok ? '已复制' : '复制失败', ok ? 'success' : 'error');
+                } catch (_) {}
+            });
+        }
+
+        // Prepare new-message toast container
+        if (typeof this.ensureNewMsgToast === 'function') this.ensureNewMsgToast();
+
+
+
+        // 房间操作
+
+        const _joinBtn = document.getElementById('joinRoomBtn');
+        const _copyBtn = document.getElementById('copyRoomBtn');
+        const _newBtn = document.getElementById('newRoomBtn');
+        if (_joinBtn) _joinBtn.addEventListener('click', () => this.joinOrCreateRoom());
+        const _joinMenuBtn = document.getElementById('joinRoomMenuBtn');
+        if (_joinMenuBtn) _joinMenuBtn.addEventListener('click', () => {
+            const mm = document.getElementById('moreMenu'); if (mm) mm.style.display = 'none';
+            this.joinOrCreateRoom();
+        });
+        if (_copyBtn) _copyBtn.addEventListener('click', () => this.copyRoomLink());
+        const _copyMenuBtn = document.getElementById('copyRoomMenuBtn');
+        if (_copyMenuBtn) _copyMenuBtn.addEventListener('click', () => {
+            const mm = document.getElementById('moreMenu'); if (mm) mm.style.display = 'none';
+            this.copyRoomLink();
+        });
+        if (_newBtn) _newBtn.addEventListener('click', () => this.createNewRoom());
+
+
+
+        // 其他操作
+
+        const _themeToggle = document.getElementById('themeToggle');
+        const _systemThemeBtn = document.getElementById('systemThemeBtn');
+        const _clearRoomBtn = document.getElementById('clearRoomBtn');
+        const _refreshBtn = document.getElementById('refreshBtn');
+        if (_themeToggle) _themeToggle.addEventListener('click', () => this.toggleTheme());
+        if (_systemThemeBtn) _systemThemeBtn.addEventListener('click', () => this.toggleFollowSystem());
+        if (_clearRoomBtn) _clearRoomBtn.addEventListener('click', () => this.clearRoom());
+        if (_refreshBtn) _refreshBtn.addEventListener('click', () => this.loadHistory(true));
+        // 初始化“跟随系统外观”按钮文本
+        try {
+            const savedTheme = localStorage.getItem('theme') || 'auto';
+            if (_systemThemeBtn) {
+                _systemThemeBtn.textContent = (savedTheme === 'auto') ? '跟随系统外观：已启用' : '跟随系统外观：未启用';
+            }
+        } catch (_) {}
+
+        // Build a compact "More" menu to hold secondary actions
+        this.setupMoreMenu && this.setupMoreMenu();
+
+
+
+        // 关闭提示横幅
+
+        const dismissBtn = document.getElementById('dismissBanner');
+
+        if (dismissBtn) {
+
+            dismissBtn.addEventListener('click', () => {
+
+                document.querySelector('.info-banner').style.display = 'none';
+
+                localStorage.setItem('bannerDismissed', 'true');
+
+            });
+
+        }
+
+
+
+        // 检查是否已关闭横幅
+
+        if (localStorage.getItem('bannerDismissed') === 'true') {
+
+            const banner = document.querySelector('.info-banner');
+
+            if (banner) banner.style.display = 'none';
+
+        }
+
+
+
+        // 模态框
+
+        const _modalClose = document.getElementById('modalClose');
+        if (_modalClose) _modalClose.addEventListener('click', () => this.closeModal());
+        const _modal = document.getElementById('modal');
+        if (_modal) {
+            _modal.addEventListener('click', (e) => {
+                if (e.target && e.target.id === 'modal') {
+                    this.closeModal();
+                }
+            });
+        }
+
+
+
+        // 房间输入框回车
+
+        const _roomInput = document.getElementById('roomIdInput');
+        if (_roomInput) {
+            _roomInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    this.joinOrCreateRoom();
+                }
+            });
+        }
+
+
+
+        this.initializeVoiceControls();
+
+
+
+        // 系统主题变化监听
+
+        try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+
+            const currentTheme = localStorage.getItem('theme') || 'auto';
+
+            if (currentTheme === 'auto') {
+
+                this.applyTheme('auto');
+
+            }
+
+        }); } catch (_) {}
+        // Safari/iOS fallback: addListener
+        try {
+            const _mql = window.matchMedia('(prefers-color-scheme: dark)');
+            if (_mql && typeof _mql.addListener === 'function') {
+                _mql.addListener(() => {
+                    const currentTheme = localStorage.getItem('theme') || 'auto';
+                    if (currentTheme === 'auto') {
+                        this.applyTheme('auto');
+                    }
+                });
+            }
+        } catch (_) {}
+
+    }
+
+
+
+    // 从剪贴板粘贴
+
+    async pasteFromClipboard() {
+
+        try {
+
+            const text = await navigator.clipboard.readText();
+
+            const messageInput = document.getElementById('messageInput');
+
+            const start = messageInput.selectionStart;
+
+            const end = messageInput.selectionEnd;
+
+            const currentValue = messageInput.value;
+
+
+
+            messageInput.value = currentValue.substring(0, start) + text + currentValue.substring(end);
+
+            messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
+
+            messageInput.focus();
+
+
+
+        } catch (error) {
+
+            console.warn('剪贴板访问失败:', error);
+
+            this.showNotification('剪贴板访问失败，请手动粘贴', 'warning');
+
+        }
+
+    }
+
+
+
+    // 发送消息
+
+    messageStatus(text, retry = false) {
+        let status=document.getElementById('messageSendStatus');
+        if(!status) {status=document.createElement('div');status.id='messageSendStatus';status.setAttribute('role','status');(document.querySelector('.composer-bar') || document.body).append(status);}
+        status.textContent=text;
+        if(retry) {const button=document.createElement('button');button.type='button';button.textContent='重试';button.addEventListener('click',()=>this.sendMessage());status.append(button);}
+    }
+
+    async sendMessage() {
+        const input=document.getElementById('messageInput');
+        if(!input || this._clearSyncPending || this.messageSending || this.messageUncertain) return;
+        const draft=input.value; const message=draft.trim();const room=this.currentRoom;
+        if(!message || !room) return;
+        this.messageSending=true;this.messageStatus('发送中…');
+        try {
+            const encryptedMessage=await window.encryption.encryptMessage(message);
+            if(room!==this.currentRoom) return;
+            let result;
+            try {
+                const response=await fetch(this.getApiUrl('send-message.php'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,message:encryptedMessage})});
+                result=await response.json();
+            } catch(error) {
+                // There is no idempotency key on the legacy message endpoint: never blindly re-POST.
+                this.messageUncertain={room,message:encryptedMessage};
+                if(room===this.currentRoom) {
+                    this.messageStatus('发送结果不确定，草稿已保留。请核对记录，勿重复发送。');
+                    const status=document.getElementById('messageSendStatus');
+                    const verify=document.createElement('button');verify.type='button';verify.textContent='刷新记录核对';verify.onclick=()=>this.loadHistory(true);
+                    const discard=document.createElement('button');discard.type='button';discard.textContent='结束本次发送';discard.onclick=()=>{if(confirm('结束本次发送状态，不会再次发送。草稿保留，请核对历史后再操作。')){this.messageUncertain=null;this.messageStatus('已结束本次发送；请核对历史，草稿仍保留。');}};
+                    status.append(verify,discard);
+                }
+                return;
+            }
+            if(room!==this.currentRoom) return;
+            if(!result.success) {this.messageStatus('发送失败：'+(result.error || '请重试'),true);return;}
+            if(input.value===draft) input.value='';
+            this.messageStatus('已发送（不代表对方已阅读）');this._justSent=true;
+            const id=result.data && result.data.id;
+            if(id) {if(!this._ownMessageIds)this._ownMessageIds=new Set();this._ownMessageIds.add(id);this.addLocalMessage(id,message,Math.floor(Date.now()/1000));}
+            this.loadHistory(true);
+        } catch(error) {if(room===this.currentRoom)this.messageStatus('发送失败：'+error.message,true);}
+        finally {this.messageSending=false;}
+    }
+
+    copyMessageButton(container, text) {
+        container._rawMessage=text;
+        const button=document.createElement('button');button.type='button';button.className='copy-message-btn';button.textContent='复制文字';
+        button.addEventListener('click',async()=>{const ok=await this.copyToClipboard(text);this.showNotification(ok?'文字已复制':'复制失败',ok?'success':'error');});
+        (container.querySelector('.message-meta') || container).append(button);
+    }
+
+    guardRoomChange() {
+        if(this._clearSyncPending || this.messageSending || this.messageUncertain || this.isUploading || this.queueRunning || this.voiceRecorder && this.voiceRecorder.state==='recording') {
+            this.showNotification('请先处理发送中的文字、录音或暂停文件传输，再切换房间', 'warning');return false;
+        }
+        if((this.transfers||[]).some(t=>t.state==='waiting')) {this.showNotification('请先暂停或取消等待中的文件，再切换房间','warning');return false;}
+        this.releaseMedia();this.messageStatus('');return true;
+    }
+
+    releaseMedia() {
+        this._previewVersion=(this._previewVersion||0)+1;
+        if(this.previewController)this.previewController.abort();
+        if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
+        document.querySelectorAll('audio[data-object-url]').forEach(audio=>{audio.pause();URL.revokeObjectURL(audio.dataset.objectUrl);audio.removeAttribute('data-object-url');audio.removeAttribute('src');});
+        if(this.downloadUrls) {for(const url of this.downloadUrls)URL.revokeObjectURL(url);this.downloadUrls.clear();}
+    }
+
+    decorateFile(container, fileInfo, room) {
+        container._fileInfo=fileInfo;container._fileRoom=room;
+        const detail=document.createElement('span');detail.className='file-type';detail.textContent=(fileInfo.type || fileInfo.mime || '文件')+' · '+this.formatFileSize(fileInfo.size || 0);
+        (container.querySelector('.file-bubble-info')||container).append(detail);
+        const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='file-select-checkbox';checkbox.setAttribute('aria-label','选择 '+(fileInfo.name||'文件'));
+        checkbox.addEventListener('change',()=>this.updateBatchDownload());container.prepend(checkbox);
+        if(fileInfo.voice) {
+            const button=document.createElement('button');button.type='button';button.className='download-btn';button.textContent='下载语音';button.addEventListener('click',()=>this.downloadFile(fileInfo.filename,fileInfo.name,!!fileInfo.encrypted,room));
+            container.append(button);
+        }
+        if(/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(fileInfo.type || fileInfo.mime || '')) {
+            const preview=document.createElement('button');preview.type='button';preview.className='preview-image';preview.textContent='预览图片';preview.addEventListener('click',()=>this.previewImage(fileInfo,room));
+            (container.querySelector('.bubble-actions')||container).append(preview);
+        }
+    }
+
+    updateBatchDownload() {
+        let bar=document.querySelector('.batch-download-bar');
+        if(!bar) {bar=document.createElement('div');bar.className='batch-download-bar';const anchor=document.querySelector('.history-stage');if(anchor)anchor.before(bar);else document.body.append(bar);}
+        const selected=[...document.querySelectorAll('.file-select-checkbox:checked')];bar.hidden=selected.length===0;bar.textContent='已选择 '+selected.length+' 项；浏览器可能询问多文件下载权限。';
+        const button=document.createElement('button');button.type='button';button.textContent='逐个下载';button.addEventListener('click',async()=>{
+            button.disabled=true;for(const box of selected) {const row=box.closest('.history-item');if(!row || row._fileRoom!==this.currentRoom)break;const info=row._fileInfo;await this.downloadFile(info.filename,info.name,!!info.encrypted,row._fileRoom);}
+            button.disabled=false;
+        });bar.append(button);
+    }
+
+    async fetchFileBlob(fileInfo, room, signal) {
+        if(room!==this.currentRoom)throw new Error('房间已切换');
+        const response=await fetch(this.getApiUrl('download.php')+'?room='+encodeURIComponent(room)+'&file='+encodeURIComponent(fileInfo.filename),{cache:'no-store',signal});
+        if(!response.ok)throw new Error('取回失败 HTTP '+response.status);
+        const blob=await response.blob();
+        if(room!==this.currentRoom)throw new Error('房间已切换');
+        if(fileInfo.encrypted && window.encryption.isSupported && window.encryption.roomKey) {
+            const result=await window.encryption.decryptFile(new Blob([blob],{type:'application/octet-stream'}),fileInfo.name);
+            if(!result)throw new Error('解密失败');return result;
+        }
+        return blob;
+    }
+
+    async previewImage(fileInfo, room) {
+        this.releaseMedia();const version=this._previewVersion;
+        this.showModal('图片预览','<p role="status">正在加载图片…</p>');
+        const controller=new AbortController();this.previewController=controller;
+        try {
+            const blob=await this.fetchFileBlob(fileInfo,room,controller.signal);
+            if(version!==this._previewVersion || room!==this.currentRoom)return;
+            const imageType=/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(blob.type) ? blob.type : (fileInfo.type || fileInfo.mime || '');
+            if(!/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(imageType))throw new Error('不支持预览此类型');
+            this.previewUrl=URL.createObjectURL(new Blob([blob],{type:imageType}));
+            const image=document.createElement('img');image.className='preview-image';image.alt=fileInfo.name || '图片';image.src=this.previewUrl;image.style.maxWidth='100%';image.style.maxHeight='65vh';
+            image.onerror=()=>{if(version===this._previewVersion)this.previewFailure(fileInfo,room,'图片无法显示');};
+            document.getElementById('modalBody').replaceChildren(image);
+        } catch(error) {if(error.name!=='AbortError'&&version===this._previewVersion)this.previewFailure(fileInfo,room,error.message);}
+    }
+
+    previewFailure(info, room, text) {
+        if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
+        const body=document.getElementById('modalBody');body.textContent='预览失败：'+text;
+        const retry=document.createElement('button');retry.type='button';retry.textContent='重试预览';retry.onclick=()=>this.previewImage(info,room);
+        const download=document.createElement('button');download.type='button';download.textContent='下载文件';download.onclick=()=>this.downloadFile(info.filename,info.name,!!info.encrypted,room);body.append(retry,download);
+    }
+    // 文件选择处理
+    async handleFileSelect(event) {
+        if (this._clearSyncPending) return;
+        if (!this.currentRoom) return this.showNotification('请先加入一个房间', 'error');
+        const files = Array.from(event.target.files || []);
+        this.ensureTransferUI();
+        for (const file of files) {
+            if (file.size > 500 * 1024 * 1024) { this.showNotification(file.name + ' 超过 500MB 限制', 'error'); continue; }
+            this.transfers.push({ id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2), file, name: file.name, room: this.currentRoom, clientId: this.clientId, state: 'waiting', offset: 0, options: {} });
+        }
+        if (event.target.type === 'file') event.target.value = '';
+        this.renderTransfers();
+        return this.pumpTransfers();
+    }
+
+    ensureTransferUI() {
+        if (!this.transfers) this.transfers = [];
+        if (document.getElementById('transferQueue')) return;
+        const queue = document.createElement('section');
+        queue.id = 'transferQueue'; queue.setAttribute('aria-label', '文件传输队列');
+        const anchor = document.querySelector('.history-stage, .composer-bar');
+        if (anchor) anchor.before(queue); else document.body.append(queue);
+        queue.addEventListener('click', e => {
+            const button = e.target.closest('button[data-action]');
+            if (button) this.transferAction(button.dataset.id, button.dataset.action);
+        });
+    }
+
+    renderTransfers() {
+        this.ensureTransferUI();
+        const queue = document.getElementById('transferQueue');
+        const labels = {waiting:'等待', preparing:'准备', uploading:'上传中', uploaded:'已上传', failed:'失败', paused:'暂停', cancelled:'取消', restored:'需继续'};
+        queue.hidden = !this.transfers.length;
+        queue.innerHTML = this.transfers.map(t => {
+            const actions = ['waiting','preparing','uploading'].includes(t.state) ? ['pause','cancel'] : t.state === 'failed' ? ['retry','remove'] : ['paused','restored'].includes(t.state) ? ['resume','cancel','remove'] : ['remove'];
+            if (t.restartRequired && ['failed','paused','restored'].includes(t.state)) actions.splice(0, actions.length, 'restart', 'remove');
+            const names = {pause:'暂停',cancel:'取消',resume:'继续',retry:'重试',restart:'重新上传',remove:'移除'};
+            return `<div class="transfer-item" data-transfer-id="${this.escapeHtml(t.id)}"><span class="transfer-name">${this.escapeHtml(t.name)}</span><span class="transfer-state" role="status">${labels[t.state]}${t.payload ? ' · ' + Math.floor((t.offset || 0) / Math.max(1,t.payload.size) * 100) + '%' : ''}${t.error ? ' · ' + this.escapeHtml(t.error) : ''}${t.room !== this.currentRoom ? ' · 房间 ' + this.escapeHtml(t.room) : ''}${t.restartRequired ? ' · 原上传任务已失效或取消；可使用已准备文件重新上传（从头开始）' : ''}${!t.payload && !['uploaded','cancelled'].includes(t.state) ? ' · 未保存，刷新后需重新选择文件' : ''}${t.payload && !t.persisted && !['uploaded','cancelled'].includes(t.state) ? ' · 仅本页可恢复' : ''}</span><div class="transfer-actions">${actions.map(a => `<button type="button" data-action="${a}" data-id="${this.escapeHtml(t.id)}">${names[a]}</button>`).join('')}</div></div>`;
+        }).join('');
+    }
+
+    async pumpTransfers() {
+        if (this._clearSyncPending) return;
+        if (this.queueRunning) return;
+        this.queueRunning = true;
+        try {
+            let task;
+            while ((task = this.transfers.find(t => t.state === 'waiting' && t.room === this.currentRoom))) {
+                this.activeTransfer = task; this.isUploading = true; task.state = 'preparing'; this.renderTransfers();
+                try {
+                    const result = await this.uploadFile(task.file, { ...task.options, task });
+                    if (!['paused','cancelled'].includes(task.state)) {
+                        task.state = 'uploaded'; task.result = result; task.offset = task.payload ? task.payload.size : task.file.size;
+                        await this.saveTransfer(task, true); task.file = null; task.payload = null;
+                    }
+                } catch (error) {
+                    if (!['paused','cancelled'].includes(task.state)) { task.state = 'failed'; task.error = error.message || '网络错误'; }
+                    await this.saveTransfer(task);
+                } finally { if(task.finish) {task.finish(task.result || {success:false,error:task.error || '传输已暂停或取消'});task.finish=null;} this.activeTransfer = null; this.currentUpload = null; this.isUploading = false; this.renderTransfers(); }
+            }
+        } finally { this.queueRunning = false; }
+    }
+
+    async transferAction(id, action) {
+        const task = (this.transfers || []).find(t => t.id === id); if (!task) return;
+        if (['resume','retry','restart'].includes(action)) {
+            if (this._clearSyncPending) return;
+            if (task.room !== this.currentRoom) return this.showNotification('请先进入任务所属房间 ' + task.room, 'warning');
+            if (this.activeTransfer === task) return;
+            if (task.restartRequired) {
+                if (action !== 'restart' || !task.payload || !['failed','paused','restored'].includes(task.state)) return;
+                // Explicit user restart only: keep prepared bytes and metadata, not the stale server task.
+                task.uploadId = null; task.offset = 0; task.restartRequired = false;
+            } else if (action === 'restart') return;
+            task.state = 'waiting'; task.error = ''; await this.saveTransfer(task); this.renderTransfers(); this.pumpTransfers(); return;
+        }
+        if (action === 'pause' || action === 'cancel' || action === 'remove') {
+            task.state = action === 'pause' ? 'paused' : 'cancelled';
+            if (action === 'pause' && task.payload && task.payload.size <= 4*1024*1024) task.error = '小文件接口不支持断点，继续时会重新上传；请先核对历史';
+            if (task.controller) task.controller.abort();
+            if (task.xhr) task.xhr.abort();
+            if (action !== 'pause' && task.uploadId) this.resumableRequest(task, 'cancel').catch(() => {});
+            await this.saveTransfer(task, action !== 'pause');
+            if (action !== 'pause') { task.file = null; task.payload = null; }
+            if (action === 'remove') this.transfers = this.transfers.filter(t => t !== task);
+            this.renderTransfers();
+        }
+    }
+
+    async transferDatabase() {
+        if (!window.indexedDB) throw new Error('本地存储不可用');
+        if (!this._transferDB) this._transferDB = new Promise((resolve,reject) => {
+            const request = indexedDB.open('cipheroom-transfer-v1', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('tasks', {keyPath:'id'});
+            request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+        });
+        return this._transferDB;
+    }
+
+    async saveTransfer(task, remove = false) {
+        if (['cancelled','uploaded'].includes(task.state)) remove = true;
+        if (!task.payload && !remove) return;
+        try {
+            const db = await this.transferDatabase();
+            await new Promise((resolve,reject) => {
+                const tx = db.transaction('tasks','readwrite'); const store = tx.objectStore('tasks');
+                if (remove) store.delete(task.id);
+                else store.put({id:task.id,name:task.name,room:task.room,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.options,smallUncertain:task.smallUncertain,restartRequired:!!task.restartRequired});
+                tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+            }); task.persisted = !remove;
+        } catch (_) { task.persisted = false; }
+    }
+
+    async restoreTransfers() {
+        this.ensureTransferUI();
+        try {
+            const db = await this.transferDatabase();
+            const rows = await new Promise((resolve,reject) => { const r=db.transaction('tasks').objectStore('tasks').getAll(); r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
+            for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) this.transfers.push({...row,state:'restored',persisted:true});
+        } catch (_) {}
+        this.renderTransfers();
+    }
+
+    checkTransfer(task) {
+        if (task.room !== this.currentRoom) { task.state = 'paused'; throw new Error('房间已切换'); }
+        if (['paused','cancelled'].includes(task.state)) throw new Error('传输已停止');
+    }
+
+    async resumableRequest(task, action, extra = {}, blob) {
+        const body = new FormData();
+        for (const [key,value] of Object.entries({action,room:task.room,client_id:task.clientId || this.clientId || '',...(task.uploadId ? {upload_id:task.uploadId} : {}),...extra})) body.append(key,value);
+        if (blob) body.append('file',blob,'chunk');
+        const controller = new AbortController(); task.controller = controller;
+        try {
+            const response = await fetch(this.getApiUrl('resumable-upload.php'), {method:'POST',body,signal:controller.signal});
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+                // A missing/cancelled server task cannot be resumed. Never restart it automatically.
+                if ([404,410].includes(response.status) && ['status','chunk','complete'].includes(action) &&
+                    this.transfers.includes(task) && task.room === this.currentRoom && !['paused','cancelled'].includes(task.state)) {
+                    task.restartRequired = true;
+                }
+                throw new Error(result.error || '续传请求失败 HTTP ' + response.status);
+            }
+            return result.data;
+        } finally { if (task.controller === controller) task.controller = null; }
+    }
+
+    async transmitPayload(task) {
+        this.checkTransfer(task); task.state = 'uploading'; this.renderTransfers();
+        if (task.payload.size <= 4 * 1024 * 1024) {
+            if (task.smallUncertain && !confirm('上次上传结果不确定，重试可能产生重复文件。确认重试？')) { task.state='paused'; throw new Error('等待确认'); }
+            task.smallUncertain=true;
+            await this.saveTransfer(task);
+            this.checkTransfer(task);
+            const form = new FormData(); for (const [key,value] of Object.entries(task.fields)) form.append(key,value);
+            form.append('room',task.room); form.append('file',task.payload,task.payload.name || task.name);
+            const data = await new Promise((resolve,reject) => {
+                const xhr = new XMLHttpRequest(); task.xhr = xhr; this.currentUpload = xhr;
+                xhr.upload.onprogress = e => { if(e.lengthComputable && task.payload && task.state==='uploading') {task.offset=Math.min(task.payload.size,task.payload.size*e.loaded/e.total);this.renderTransfers();} };
+                xhr.onload = () => { task.xhr=null;try { const r=JSON.parse(xhr.responseText);if(xhr.status>=200&&xhr.status<300&&r.success) {task.smallUncertain=false;resolve(r.data);} else {task.smallUncertain=false;reject(new Error(r.error||'上传失败'));} } catch (_) {task.smallUncertain=true;reject(new Error('上传响应不确定'));} };
+                xhr.onerror = () => {task.smallUncertain=true;reject(new Error('网络中断；上传结果不确定'));};
+                xhr.onabort = () => {task.smallUncertain=true;reject(new Error('传输已停止；服务器可能已收到文件'));};
+                xhr.open('POST',this.getApiUrl('upload.php'));xhr.send(form);
+            }); return {success:true,data};
+        }
+        let state;
+        if (task.uploadId) state = await this.resumableRequest(task,'status');
+        else {
+            state = await this.resumableRequest(task,'init',{...task.fields,size:task.payload.size,file_name:task.payload.name || task.name,file_type:task.payload.type || 'application/octet-stream'});
+            task.uploadId = state.upload_id; await this.saveTransfer(task);
+        }
+        this.checkTransfer(task);
+        if (state.complete) return {success:true,data:state.result};
+        task.offset = Number(state.offset) || 0;
+        while (task.offset < task.payload.size) {
+            this.checkTransfer(task);
+            const start=task.offset; const chunk=task.payload.slice(start,start+2*1024*1024);
+            const next=await this.resumableRequest(task,'chunk',{offset:start},chunk);
+            if (!(Number(next.offset)>start && Number(next.offset)<=task.payload.size)) throw new Error('服务器返回无效断点');
+            task.offset=Number(next.offset); await this.saveTransfer(task);this.renderTransfers();
+        }
+        this.checkTransfer(task);
+        try { const data = await this.resumableRequest(task,'complete'); return {success:true,data}; }
+        catch (error) {
+            if (task.restartRequired || ['paused','cancelled'].includes(task.state)) throw error;
+            const status = await this.resumableRequest(task,'status');
+            if (status.complete) return {success:true,data:status.result};
+            throw error;
+        }
+    }
+
+    async uploadFile(file, options = {}) {
+        if (this._clearSyncPending) return {success:false,error:'清空后正在同步房间，请稍候'};
+        if (!options.task) {
+            this.ensureTransferUI();
+            const task={id:'task-'+Date.now()+'-'+Math.random().toString(36).slice(2),file,name:file.name,room:this.currentRoom,clientId:this.clientId,state:'waiting',offset:0,options};
+            const done=new Promise(resolve=>{task.finish=resolve;});
+            this.transfers.push(task);this.renderTransfers();this.pumpTransfers();
+            return done;
+        }
+        const task=options.task;
+        if (!task.payload) {
+            const formData = new FormData();
+            const voiceOptions = options || {};
+            const isVoice = voiceOptions.isVoice === true;
+            let encryptedFile = file;
+            let originalName = file.name;
+            const originalType = String(file.type || '').split(';', 1)[0].trim().toLowerCase();
+            let originalSize = file.size;
+            if (isVoice) {
+                formData.append('isVoice', 'true');
+                formData.append('voiceDuration', String(voiceOptions.duration || 0));
+                formData.append('voiceMime', voiceOptions.mime || file.type || 'audio/webm');
+            }
+            if (file.size <= window.encryption.maxEncryptSize && window.encryption.isSupported && window.encryption.roomKey) {
+                try {
+                    encryptedFile = await window.encryption.encryptFile(file);
+                    formData.append('encrypted', 'true');
+                    formData.append('originalName', originalName);
+                    formData.append('originalType', originalType);
+                    formData.append('originalSize', originalSize.toString());
+                } catch (encError) {
+                    console.warn('文件加密失败，使用非加密方式:', encError);
+                    formData.append('encrypted', 'false');
+                }
+            } else { formData.append('encrypted', 'false'); }
+            if (encryptedFile && typeof encryptedFile === 'object' && 'encrypted' in encryptedFile) {
+                if (encryptedFile.encrypted) { encryptedFile = encryptedFile.data || file; }
+                else { formData.set('encrypted', 'false'); encryptedFile = encryptedFile.data || file; }
+            }
+            if (formData.get('encrypted') !== 'true' && encryptedFile instanceof Blob && encryptedFile.type !== originalType) {
+                encryptedFile = new File([encryptedFile], encryptedFile.name || originalName, {type:originalType,lastModified:encryptedFile.lastModified || file.lastModified});
+            }
+            task.payload = encryptedFile; task.fields = Object.fromEntries(formData.entries());
+            await this.saveTransfer(task);
+        }
+        this.checkTransfer(task);
+        const result = await this.transmitPayload(task);
+        if (task.room === this.currentRoom && !['paused','cancelled'].includes(task.state)) {
+            if (!this._ownMessageIds) this._ownMessageIds = new Set();
+            if (result.data && result.data.id) this._ownMessageIds.add(result.data.id);
+            this.loadHistory(true);
+        }
+        return result;
+    }
+
+    cancelUpload() {
+        if (this.activeTransfer) this.transferAction(this.activeTransfer.id,'cancel');
+    }
+    // 显示上传进度
+
+    showUploadProgress(percent) {
+
+        const uploadArea = document.getElementById('uploadArea');
+
+        const uploadProgress = document.getElementById('uploadProgress');
+
+        const progressFill = document.getElementById('progressFill');
+
+        const progressText = document.getElementById('progressText');
+
+
+
+        uploadArea.style.display = 'none';
+
+        uploadProgress.style.display = 'block';
+
+
+
+        progressFill.style.width = percent + '%';
+
+        progressText.textContent = Math.round(percent) + '%';
+
+    }
+
+
+
+    // 隐藏上传进度
+
+    hideUploadProgress() {
+
+        const uploadArea = document.getElementById('uploadArea');
+
+        const uploadProgress = document.getElementById('uploadProgress');
+
+
+
+        uploadArea.style.display = 'block';
+
+        uploadProgress.style.display = 'none';
+
+    }
+
+
+
+    // 开始轮询
+
+    startPolling() {
+        this.stopPolling();
+        if (typeof this._pollDelay !== 'number') this._pollDelay = 2000;
+        if (typeof this._noUpdateStreak !== 'number') this._noUpdateStreak = 0;
+        const tick = async () => {
+            if (!this.currentRoom) return;
+            if (this._historyLoading) {
+                this.pollInterval = setTimeout(tick, this._pollDelay);
+                return;
+            }
+            const prev = (typeof this.lastMessageId === 'number') ? this.lastMessageId : 0;
+            let appended = 0;
+        const wasNearBottom = (typeof this.isNearBottom === 'function') ? this.isNearBottom(historyList) : true;
+            try { appended = await this.loadHistory(); } catch (_) {}
+            const updated = (typeof this.lastMessageId === 'number' && this.lastMessageId > prev) || (appended > 0);
+            if (updated) { this._noUpdateStreak = 0; this._pollDelay = 2000; }
+            else {
+                this._noUpdateStreak++;
+                if (this._noUpdateStreak >= 10) this._pollDelay = 12000;
+                else if (this._noUpdateStreak >= 5) this._pollDelay = 8000;
+                else if (this._noUpdateStreak >= 2) this._pollDelay = 4000;
+            }
+            this.pollInterval = setTimeout(tick, this._pollDelay);
+        };
+        this.pollInterval = setTimeout(tick, this._pollDelay);
+    }
+
+
+    // 停止轮询
+
+    stopPolling() {
+
+        if (this.pollInterval) {
+
+            clearInterval(this.pollInterval);
+
+            this.pollInterval = null;
+
+        }
+
+    }
+
+
+
+    // 加载历史记录
+
+    loadHistory(force = false, clearSync = false) {
+        if (this._clearSyncPending && !clearSync) return Promise.resolve(0);
+        if (this._historyPromise) return this._historyPromise;
+        const pending = this._loadHistory(force);
+        this._historyPromise = pending;
+        pending.finally(() => { if (this._historyPromise === pending) this._historyPromise = null; });
+        return pending;
+    }
+
+    async _loadHistory(force = false) {
+
+        if (!this.currentRoom) {
+            return 0;
+        }
+
+
+
+        const historyRoom = this.currentRoom;
+        const historyGeneration = this._historyGeneration || 0;
+        const knownLast = typeof this.lastMessageId === 'number' ? this.lastMessageId : 0;
+        const effectiveAfter = knownLast;
+        if (this._historyLoading) return 0;
+        this._historyLoading = true;
+        try {
+
+            const params = new URLSearchParams({
+
+                room: this.currentRoom,
+
+                // 轻微回退一条，避免基线/轮询竞态导致新消息被跳过
+                after: String(Math.max(0, effectiveAfter - 1)),
+
+                clear_check: '1'
+
+            });
+
+            if (this.clientId) {
+
+                params.set('client_id', this.clientId);
+
+            }
+
+            const response = await fetch(`${this.getApiUrl('get-history.php')}?${params.toString()}`);
+
+
+
+            if (!response.ok) {
+
+                throw new Error(`HTTP ${response.status}`);
+
+            }
+
+
+
+            let result = await response.json();
+            if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
+            const clearId = result.data && result.data.room_info && result.data.room_info.clear_id;
+            if (result.success && clearId && String(clearId) !== this.lastClearId && effectiveAfter > 0) {
+                // IDs may restart after a clear; the old cursor can omit the first new rows.
+                params.set('after', '0');
+                const fresh = await fetch(`${this.getApiUrl('get-history.php')}?${params.toString()}`);
+                if (!fresh.ok) throw new Error(`HTTP ${fresh.status}`);
+                result = await fresh.json();
+            }
+
+
+
+            if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
+            if (result.success) {
+
+                // ignore server baseline here to avoid skipping messages across devices
+
+                if (result.data && Object.prototype.hasOwnProperty.call(result.data, 'encryption')) {
+
+                    await this.syncEncryptionState(result.data.encryption);
+
+                } else {
+
+                    await this.syncEncryptionState(null);
+
+                }
+
+
+
+                if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
+                const history = (result.data && result.data.history) || [];
+
+                // Detect remote clears via clear_id and reset UI as needed
+                try {
+                    const roomInfo = result.data && result.data.room_info ? result.data.room_info : null;
+                    const serverClearId = roomInfo && roomInfo.clear_id ? String(roomInfo.clear_id) : null;
+                    if (serverClearId) {
+                        if (this.lastClearId !== serverClearId) {
+                            // Includes the first observed clear: stale DOM must not survive it.
+                            this.lastClearId = serverClearId;
+                            this.lastMessageId = 0;
+                            this.clearHistoryDisplay();
+                            if (this.voiceCache && typeof this.voiceCache.clear === 'function') {
+                                this.voiceCache.clear();
+                            }
+                        }
+                    }
+                } catch (_) { /* noop */ }
+
+
+
+                // 检查是否有新消息或强制刷新
+
+                if (history.length > 0 || force) {
+
+                    const appendedCount = await this.displayHistory(history);
+
+
+
+                    // 更新最后消息ID
+
+                    if (history.length > 0) {
+
+                        this.lastMessageId = Math.max(...history.map(item => item.id));
+
+                    }
+
+                }
+
+
+
+                // 更新统计信息
+
+                this.updateStats(result.data);
+                this._historySyncedGeneration = historyGeneration;
+                this._historyLoading = false;
+                return (typeof appendedCount === 'number') ? appendedCount : history.length;
+            } else {
+                console.error('加载历史记录失败:', result.error);
+                this._historyLoading = false;
+                return 0;
+            }
+
+        } catch (error) {
+
+            console.error('Load history error:', error);
+            this._historyLoading = false;
+            return 0;
+        }
+    }
+
+
+
+    // 显示历史记录
+
+    async displayHistory(history) {
+        const displayRoom=this.currentRoom;
+
+        const historyList = document.getElementById('historyList');
+        let appended = 0;
+        const wasNearBottom = (typeof this.isNearBottom === 'function') ? this.isNearBottom(historyList) : true;
+
+
+
+        // 如果是首次加载，清空现有内容
+
+        if (this.lastMessageId === 0) {
+
+            historyList.innerHTML = '';
+
+        }
+
+
+
+        for (const item of history) {
+
+            const existingItem = document.querySelector(`[data-id="${item.id}"]`);
+
+            if (existingItem) {
+
+                continue; // 跳过已存在的项目
+
+            }
+
+
+
+            const historyItem = document.createElement('div');
+
+            // 判断是否为自己发送的消息
+            const isOwn = this._ownMessageIds && this._ownMessageIds.has(item.id);
+            const ownerClass = isOwn ? 'own' : 'other';
+            
+            // 调试信息：语音消息位置问题
+            if (item.type === 'voice') {
+                console.log('Voice message positioning debug:', {
+                    messageId: item.id,
+                    isOwn: isOwn,
+                    ownerClass: ownerClass,
+                    _ownMessageIds: this._ownMessageIds ? Array.from(this._ownMessageIds) : null,
+                    hasMessageId: this._ownMessageIds ? this._ownMessageIds.has(item.id) : false
+                });
+            }
+            
+            // 标注类型以匹配样式（.history-item.message / .history-item.file / .history-item.voice）
+            let typeClass = 'file'; // 默认为file
+            if (item.type === 'message') {
+                typeClass = 'message';
+            } else if (item.type === 'voice') {
+                typeClass = 'voice';
+            }
+            historyItem.className = 'history-item ' + typeClass + ' ' + ownerClass;
+
+            historyItem.setAttribute('data-id', item.id);
+
+
+
+            if (item.type === 'message') {
+
+                await this.renderMessage(historyItem, item);
+
+            } else if (item.type === 'file' || item.type === 'voice') {
+
+                await this.renderFile(historyItem, item);
+
+            }
+
+
+
+            if(displayRoom!==this.currentRoom)return 0;
+            historyList.appendChild(historyItem);
+            appended++;
+
+        }
+
+
+
+        // 滚动到底部
+        // Only scroll when user near bottom or after local send
+        // Only scroll or show toast based on position/state
+        if (appended > 0) { if (wasNearBottom || this._justSent) { this.scrollToBottom(); if (this.hideNewMsgToast) this.hideNewMsgToast(); } else { if (this.showNewMsgToast) this.showNewMsgToast(appended); } }
+        this._justSent = false;
+        return appended;
+
+    }
+
+    async renderMessage(container, item) {
+
+        try {
+
+            const decryptedContent = await window.encryption.decryptMessage(item.content);
+
+            const isEncrypted = item.content.encrypted === true;
+
+
+
+            container.innerHTML = `
+
+                <div class="message-bubble">
+
+                    <div class="bubble-content message-content">
+
+                        ${this.linkifyText(decryptedContent)}
+
+                    </div>
+
+                </div>
+
+                <div class="message-meta">
+
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                    <span class="message-encryption ${isEncrypted ? 'encrypted' : ''}">
+
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="${isEncrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+
+                        </svg>
+
+                        ${isEncrypted ? '已加密' : '未加密'}
+
+                    </span>
+
+                </div>
+
+            `;
+            this.copyMessageButton(container, decryptedContent);
+
+        } catch (error) {
+
+            console.error('消息渲染失败:', error, item);
+
+            container.innerHTML = `
+
+                <div class="message-bubble">
+
+                    <div class="bubble-content message-content">
+
+                        <em>消息解密失败</em>
+
+                    </div>
+
+                </div>
+
+                <div class="message-meta">
+
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                    <span class="message-encryption">
+
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="M12,2C13.1,2 14,2.9 14,4C14,5.1 13.1,6 12,6C10.9,6 10,5.1 10,4C10,2.9 10.9,2 12,2M21,9V7L15,1H5C3.89,1 3,1.89 3,3V21A2,2 0 0,0 5,23H19A2,2 0 0,0 21,21V9M19,9H14V4H5V21H19V9Z"/>
+
+                        </svg>
+
+                        错误
+
+                    </span>
+
+                </div>
+
+            `;
+
+        }
+
+    }
+
+
+
+    // 渲染文件
+
+    async renderFile(container, item) {
+
+        const fileInfo = JSON.parse(item.content);
+        const fileRoom = this.currentRoom;
+
+        
+
+        // 注意：不要在这里重新设置className，因为它已经在displayHistory中设置了
+        // 包含了正确的own/other类名
+
+
+
+        if (fileInfo && fileInfo.voice) {
+
+            // 改进的时长处理，包含容错逻辑
+            let duration = 0;
+            if (fileInfo.duration !== undefined && fileInfo.duration !== null) {
+                duration = Number(fileInfo.duration);
+                if (isNaN(duration) || duration < 0) {
+                    duration = 0;
+                }
+            }
+            const durationLabel = this.formatVoiceDuration(duration);
+
+            container.innerHTML = `
+
+                <div class="message-bubble">
+
+                    <div class="bubble-content voice-content">
+
+                        <div class="file-bubble-content">
+
+                            <svg class="file-bubble-icon" viewBox="0 0 24 24" fill="currentColor">
+
+                                <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+
+                            </svg>
+
+                            <div class="file-bubble-info">
+
+                                <div class="file-bubble-name">${this.escapeHtml(this.getVoiceDisplayName(fileInfo))}</div>
+
+                                <div class="file-bubble-size">${durationLabel || '00:00'}</div>
+
+                            </div>
+
+                        </div>
+
+                        <div class="bubble-actions">
+
+                            <button type="button" class="voice-play-btn btn-secondary" data-filename="${this.escapeHtml(fileInfo.filename || '')}" data-name="${this.escapeHtml(fileInfo.name || 'voice.webm')}" data-encrypted="${fileInfo.encrypted ? 'true' : 'false'}" data-mime="${this.escapeHtml(fileInfo.mime || fileInfo.type || 'audio/webm')}">
+                                <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
+                                </svg>
+                                播放
+                            </button>
+
+                            <audio class="voice-audio" style="display:none" controls></audio>
+
+                        </div>
+
+                    </div>
+
+                </div>
+
+                <div class="message-meta">
+
+                    <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                    <span class="message-encryption ${fileInfo.encrypted ? 'encrypted' : ''}">
+
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="${fileInfo.encrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+
+                        </svg>
+
+                        ${fileInfo.encrypted ? '已加密' : '未加密'}
+
+                    </span>
+
+                </div>
+
+            `;
+
+
+
+            const playBtn = container.querySelector('.voice-play-btn');
+
+            const audioEl = container.querySelector('.voice-audio');
+
+            if (playBtn && audioEl) {
+
+                playBtn.addEventListener('click', () => this.playVoiceMessage(playBtn, audioEl, fileInfo));
+
+            }
+
+            this.decorateFile(container, fileInfo, fileRoom);
+            return;
+
+        }
+
+
+
+        container.innerHTML = `
+
+            <div class="message-bubble">
+
+                <div class="bubble-content file-content">
+
+                    <div class="file-bubble-content">
+
+                        <svg class="file-bubble-icon" viewBox="0 0 24 24" fill="currentColor">
+
+                            <path d="M13,9V3.5L18.5,9M6,2C4.89,2 4,2.89 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6Z"/>
+
+                        </svg>
+
+                        <div class="file-bubble-info">
+
+                            <div class="file-bubble-name">${this.escapeHtml(fileInfo.name)}</div>
+
+                            <div class="file-bubble-size">${this.formatFileSize(fileInfo.size)}</div>
+
+                        </div>
+
+                    </div>
+
+                    <div class="bubble-actions">
+
+                        <button class="download-btn">
+
+                            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                                <path d="M5,20H19V18H5M19,9H15V3H9V9H5L12,16L19,9Z"/>
+
+                            </svg>
+
+                            下载
+
+                        </button>
+
+                    </div>
+
+                </div>
+
+            </div>
+
+            <div class="message-meta">
+
+                <span class="message-time">${this.formatTime(item.timestamp)}</span>
+
+                <span class="message-encryption ${fileInfo.encrypted ? 'encrypted' : ''}">
+
+                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+
+                        <path d="${fileInfo.encrypted ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+
+                    </svg>
+
+                    ${fileInfo.encrypted ? '已加密' : '未加密'}
+
+                </span>
+
+            </div>
+
+        `;
+
+
+
+        const downloadBtn = container.querySelector('.download-btn');
+
+        if (downloadBtn) {
+
+            downloadBtn.addEventListener('click', () => this.downloadFile(
+
+                fileInfo.filename,
+
+                fileInfo.name,
+
+                !!fileInfo.encrypted, fileRoom
+
+            ));
+
+        }
+        this.decorateFile(container, fileInfo, fileRoom);
+
+    }
+
+
+
+    async downloadFile(filename, originalName, isEncrypted, room = this.currentRoom) {
+        if (room !== this.currentRoom) return;
+
+        try {
+
+            const url = this.getApiUrl('download.php') + `?room=${encodeURIComponent(room)}&file=${encodeURIComponent(filename)}`;
+
+
+
+            if (isEncrypted && window.encryption.isSupported && window.encryption.roomKey) {
+
+                // 加密文件需要解密
+
+                const response = await fetch(url, { cache: 'no-store' });
+
+                if (!response.ok) {
+
+                    throw new Error('下载失败');
+
+                }
+
+
+
+                const encryptedBuffer = await response.arrayBuffer();
+
+                const encryptedBlob = new Blob([encryptedBuffer], { type: 'application/octet-stream' });
+
+                const decryptedBlob = await window.encryption.decryptFile(encryptedBlob, originalName);
+
+                if (!decryptedBlob) { throw new Error('解密失败'); }
+
+                if(room!==this.currentRoom)return;
+                const downloadUrl = URL.createObjectURL(decryptedBlob);
+                if(!this.downloadUrls)this.downloadUrls=new Set();this.downloadUrls.add(downloadUrl);
+
+
+
+            const a = document.createElement('a');
+            a.href = downloadUrl;
+            a.download = originalName || 'download';
+
+                document.body.appendChild(a);
+
+                a.click();
+
+                document.body.removeChild(a);
+
+
+
+                setTimeout(()=>{URL.revokeObjectURL(downloadUrl);if(this.downloadUrls)this.downloadUrls.delete(downloadUrl);},30000);
+
+            } else {
+
+                // 非加密文件直接下载
+
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = originalName;
+
+                document.body.appendChild(a);
+
+                a.click();
+
+                document.body.removeChild(a);
+
+            }
+
+
+
+            this.showNotification('下载开始', 'success');
+
+        } catch (error) {
+
+            console.error('下载失败:', error);
+
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+        }
+
+    }
+
+
+
+    // 清空房间
+
+    setClearSyncPending(pending) {
+        this._clearSyncPending = pending;
+        if (pending) {
+            this._clearDisabledControls = [...document.querySelectorAll('#sendBtn, #fileInput, #voiceRecordBtn, #clearRoomBtn')].map(element => [element, element.disabled]);
+            for (const [element] of this._clearDisabledControls) element.disabled = true;
+        } else {
+            for (const [element, disabled] of this._clearDisabledControls || []) element.disabled = disabled;
+            this._clearDisabledControls = null;
+        }
+    }
+
+    async syncClearedRoom() {
+        if (this._clearSyncRunning) return false;
+        this._clearSyncRunning = true;
+        try {
+            // Drain any pre-clear response before the authoritative post-clear GET.
+            if (this._historyPromise) await this._historyPromise;
+            await this.loadHistory(true, true);
+            if (this._historySyncedGeneration === this._historyGeneration) {
+                this.setClearSyncPending(false);
+                this.messageStatus('房间同步完成，可以发送');
+                return true;
+            }
+            this.messageStatus('清空后同步未完成，发送、上传和录音暂不可用。');
+            const retry = document.createElement('button');
+            retry.type = 'button'; retry.textContent = '重试房间同步';
+            retry.onclick = () => this.syncClearedRoom();
+            document.getElementById('messageSendStatus').append(retry);
+            return false;
+        } finally { this._clearSyncRunning = false; }
+    }
+
+    async clearRoom() {
+
+        if (this._clearSyncPending) return;
+        if (this.messageSending || this.messageUncertain || this.isUploading || this.queueRunning || this.voiceRecorder && this.voiceRecorder.state === 'recording') {
+            this.showNotification('请先处理发送中的文字、录音或文件传输，再清空房间', 'warning');
+            return;
+        }
+
+        if (!this.currentRoom) {
+
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+            return;
+
+        }
+
+
+
+        if (!confirm('确定清空当前房间在所有设备上的文字、文件和语音记录吗？这不会删除已下载到设备的文件；房间内的清空操作不可撤销。')) {
+
+            return;
+
+        }
+
+
+
+        this.setClearSyncPending(true);
+        this._historyGeneration = (this._historyGeneration || 0) + 1;
+        this.messageStatus('清空后正在同步房间，请稍候…');
+        try {
+
+            const response = await fetch(this.getApiUrl('clear-room.php'), {
+
+                method: 'POST',
+
+                headers: {
+
+                    'Content-Type': 'application/json',
+
+                },
+
+                body: JSON.stringify({
+
+                    room: this.currentRoom,
+
+                    client_id: this.clientId || ''
+
+                })
+
+            });
+
+
+
+            const result = await response.json();
+
+
+
+            if (result.success) {
+
+                if (this._historyPromise) await this._historyPromise;
+
+                this.clearHistoryDisplay();
+
+                this.lastMessageId = 0;
+
+                this.updateStats({ messageCount: 0, fileCount: 0, totalSize: 0 });
+
+                if (this.voiceCache) {
+
+                    this.voiceCache.clear();
+
+                }
+
+                if (await this.syncClearedRoom()) this.showNotification('房间已清空', 'success');
+
+            } else {
+
+                this.showNotification('操作失败: ' + (result.error || '清空失败'), 'error');
+                await this.syncClearedRoom();
+
+            }
+
+        } catch (error) {
+
+            console.error('清空房间失败:', error);
+
+            // A lost POST response is not permission to re-POST; only refresh state.
+            await this.syncClearedRoom();
+
+            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+        }
+
+    }
+
+
+
+    // 清空历史记录显示
+
+    clearHistoryDisplay() {
+
+        const historyList = document.getElementById('historyList');
+
+        this.releaseMedia();
+        historyList.innerHTML = '<div class="empty-state">暂无消息</div>';
+        this.updateBatchDownload();
+
+    }
+
+
+
+    // 更新统计信息
+
+    updateStats(data) {
+
+        if (!data) return;
+
+
+
+        const messageCount = data.messageCount || 0;
+
+        const fileCount = data.fileCount || 0;
+
+        const totalSize = data.totalSize || 0;
+
+
+
+        document.getElementById('messageCount').textContent = messageCount;
+
+        document.getElementById('fileCount').textContent = fileCount;
+
+        document.getElementById('totalSize').textContent = this.formatFileSize(totalSize);
+
+    }
+
+
+
+    // 滚动到底部
+
+    scrollToBottom() {
+
+        const historyList = document.getElementById('historyList');
+
+        if (!historyList) return;
+        historyList.scrollTop = historyList.scrollHeight;
+
+    }
+
+
+    // Helper: is the history list near bottom (within 40px)
+    isNearBottom(el) {
+        if (!el) return true;
+        return (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);
+    }
+
+
+
+    // 格式化时间
+
+    formatTime(timestamp) {
+
+        const date = new Date(timestamp * 1000);
+
+        const now = new Date();
+
+
+
+        if (date.toDateString() === now.toDateString()) {
+
+            // 今天，只显示时间
+
+            return date.toLocaleTimeString('zh-CN', {
+
+                hour: '2-digit',
+
+                minute: '2-digit'
+
+            });
+
+        } else {
+
+            // 其他日期，显示月日和时间
+
+            return date.toLocaleString('zh-CN', {
+
+                month: '2-digit',
+
+                day: '2-digit',
+
+                hour: '2-digit',
+
+                minute: '2-digit'
+
+            });
+
+        }
+
+    }
+
+
+
+    // 格式化文件大小
+
+    formatFileSize(bytes) {
+
+        if (bytes === 0) return '0 B';
+
+        const k = 1024;
+
+        const sizes = ['B', 'KB', 'MB', 'GB'];
+
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+
+    }
+
+
+
+    // HTML转义
+
+    escapeHtml(text) {
+
+        const div = document.createElement('div');
+
+        div.textContent = text;
+
+        return div.innerHTML;
+
+    }
+
+    // 将纯文本中的 URL 转成可点击链接（先转义再链接化）
+    linkifyText(text) {
+        const escaped = this.escapeHtml(text || '');
+        const withBreaks = escaped.replace(/\r?\n/g, '<br>');
+        const urlRe = /((https?:\/\/|www\.)[^\s<]+)/gi;
+        return withBreaks.replace(urlRe, (m) => {
+            let href = m;
+            if (/^www\./i.test(href)) href = 'http://' + href;
+            const safeHref = href.replace(/"/g, '&quot;');
+            return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${m}</a>`;
+        });
+    }
+
+
+
+    // 显示通知
+
+    showNotification(message, type = 'info') {
+
+        // 创建通知元素
+
+        const notification = document.createElement('div');
+
+        notification.className = `notification notification-${type}`;
+
+        notification.setAttribute('role', type === 'error' ? 'alert' : 'status');
+        notification.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
+        notification.setAttribute('aria-atomic', 'true');
+
+        notification.innerHTML = `
+
+            <span class="notification-message">${this.escapeHtml(message)}</span>
+
+            <button type="button" class="notification-close" aria-label="关闭通知">×</button>
+
+        `;
+
+
+
+        // 添加到页面
+
+        let stack = document.getElementById('notificationStack');
+        if (!stack) {
+            stack = document.createElement('div');
+            stack.id = 'notificationStack';
+            stack.className = 'notification-stack';
+            Object.assign(stack.style, {
+                position: 'fixed', right: '16px', bottom: '16px', zIndex: '10000',
+                display: 'flex', flexDirection: 'column', gap: '8px',
+                maxWidth: 'calc(100vw - 32px)', pointerEvents: 'none'
+            });
+            document.body.appendChild(stack);
+        }
+        Object.assign(notification.style, { position: 'relative', inset: 'auto', pointerEvents: 'auto' });
+        stack.appendChild(notification);
+
+
+
+        // 绑定关闭事件
+
+        const closeBtn = notification.querySelector('.notification-close');
+
+        closeBtn.addEventListener('click', () => {
+
+            notification.remove();
+
+        });
+
+
+
+        // 自动关闭
+
+        setTimeout(() => {
+
+            if (notification.parentNode) {
+
+                notification.remove();
+
+            }
+
+        }, 5000);
+
+
+
+        // 添加显示动画
+
+        setTimeout(() => {
+
+            notification.classList.add('show');
+
+        }, 10);
+
+    }
+
+
+
+    // 显示模态框
+
+    showModal(title, content) {
+
+        document.getElementById('modalTitle').textContent = title;
+
+        document.getElementById('modalBody').innerHTML = content;
+
+        document.getElementById('modal').style.display = 'flex';
+
+    }
+
+
+
+    // 关闭模态框
+
+    closeModal() {
+
+        this.releaseMedia();
+        document.getElementById('modal').style.display = 'none';
+
+    }
+
+}
+
+
+
+// 初始化应用
+
+// ---- Enhanced API path detection helpers ----
+
+SecureTransferApp.prototype.normalizeBasePath = function(p) {
+
+    if (!p) return '/api/';
+
+    try {
+
+        if (/^https?:\/\//i.test(p)) {
+
+            const u = new URL(p);
+
+            p = u.pathname || '/api/';
+
+        }
+
+    } catch (_) { /* ignore */ }
+
+    if (!p.startsWith('/')) p = '/' + p;
+
+    if (!p.endsWith('/')) p += '/';
+
+    return p;
+
+};
+
+
+
+SecureTransferApp.prototype.detectApiPathV2 = async function() {
+
+    const path = window.location.pathname;
+
+    console.log('检测API路径 - 当前路径:', path);
+
+
+
+    // 允许通过查询参数覆盖（?api=/ts/api/ 或 ?apiBase=/ts/api/）
+
+    try {
+
+        const url = new URL(window.location.href);
+
+        const override = url.searchParams.get('api') || url.searchParams.get('apiBase');
+
+        if (override) {
+
+            const normalized = this.normalizeBasePath(override);
+
+            console.log('使用参数覆盖的API路径:', normalized);
+
+            return normalized;
+
+        }
+
+    } catch (_) { /* ignore */ }
+
+
+
+    // 候选路径集合
+
+    const candidates = new Set();
+
+    const parts = path.split('/').filter(Boolean);
+
+    console.log('路径部分:', parts);
+
+    if (parts.length > 0) {
+
+        candidates.add(this.normalizeBasePath(`/${parts[0]}/api/`));
+
+    }
+
+    try {
+
+        const relativeApi = new URL('api/', window.location.href);
+
+        candidates.add(this.normalizeBasePath(relativeApi.pathname));
+
+    } catch (_) { /* ignore */ }
+
+    candidates.add('/api/');
+
+
+
+    // 逐个验证：GET status-check -> GET server-info -> HEAD server-info
+
+    for (const testPath of candidates) {
+
+        console.log('测试API路径:', testPath);
+
+        try {
+
+            let resp = await fetch(testPath + 'status-check.php', { method: 'GET', cache: 'no-store' });
+
+            if (resp.ok) {
+                let valid = false;
+                try {
+                    const body = await resp.json();
+                    valid = !!(body && body.success === true);
+                } catch (_) {
+                    valid = false;
+                }
+                if (valid) {
+                    console.log('找到有效的API路径:', testPath);
+                    return testPath;
+                }
+            }
+
+            resp = await fetch(testPath + 'server-info.php', { method: 'GET', cache: 'no-store' });
+
+            if (resp.ok) {
+                let valid = false;
+                try {
+                    const body = await resp.json();
+                    valid = !!(body && body.success === true);
+                } catch (_) {
+                    valid = false;
+                }
+                if (valid) {
+                    console.log('找到有效的API路径:', testPath);
+                    return testPath;
+                }
+            }
+
+        } catch (e) {
+
+            console.warn('路径校验失败:', testPath, e.message);
+
+        }
+
+    }
+
+
+
+    // 全部失败：按目录结构回退
+
+    if (parts.length > 0) {
+
+        const fallback = this.normalizeBasePath(`/${parts[0]}/api/`);
+
+        console.log('使用目录回退API路径:', fallback);
+
+        return fallback;
+
+    }
+
+    console.log('使用默认API路径: /api/');
+
+    return '/api/';
+
+};
+
+
+
+SecureTransferApp.prototype.initApiPathV2 = async function() {
+
+    this.apiBasePath = await this.detectApiPathV2();
+
+    console.log('最终API路径:', this.apiBasePath);
+
+};
+
+
+
+SecureTransferApp.prototype.initializeVoiceControls = function() {
+    const recordBtn = document.getElementById('voiceRecordBtn');
+    const cancelBtn = document.getElementById('cancelVoiceBtn');
+    const indicator = document.getElementById('voiceIndicator');
+    const timer = document.getElementById('voiceTimer');
+
+    this.voiceElements = {
+        recordBtn: recordBtn || null,
+        cancelBtn: cancelBtn || null,
+        indicator: indicator || null,
+        timer: timer || null,
+        initialLabel: recordBtn ? recordBtn.textContent.trim() : ''
+    };
+
+    if (!recordBtn || !indicator || !timer) {
+        return;
+    }
+
+    if (recordBtn.dataset.voiceReady === 'true') {
+        this.voiceElements.initialLabel = recordBtn.textContent.trim();
+        this.voiceElements.recordBtn = recordBtn;
+        this.voiceElements.cancelBtn = cancelBtn || null;
+        this.voiceElements.indicator = indicator;
+        this.voiceElements.timer = timer;
+        return;
+    }
+
+    indicator.style.display = 'none';
+    timer.textContent = '00:00';
+
+    recordBtn.disabled = false;
+    recordBtn.classList.remove('recording');
+
+    if (!this.voiceSupported) {
+        recordBtn.disabled = true;
+        recordBtn.title = 'Voice recording is not supported in this browser';
+        recordBtn.dataset.voiceReady = 'true';
+        return;
+    }
+
+    recordBtn.title = '';
+    recordBtn.dataset.voiceReady = 'true';
+    recordBtn.addEventListener('click', () => {
+        if (!this.voiceRecorder || this.voiceRecorder.state !== 'recording') {
+            this.startVoiceRecording().catch((err) => {
+                console.error('startVoiceRecording failed:', err);
+                this.showNotification('语音录制失败: ' + (err && err.message ? err.message : String(err)), 'error');
+            });
+        } else {
+            this.stopVoiceRecording(true);
+        }
+    });
+
+    if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => this.cancelVoiceRecording());
+    }
+};
+
+SecureTransferApp.prototype.startVoiceRecording = async function() {
+    if (this._clearSyncPending) return;
+    if (!this.voiceSupported) {
+        this.showNotification('当前浏览器不支持语音录制', 'warning');
+        return;
+    }
+
+    if (this.voiceRecorder && this.voiceRecorder.state === 'recording') {
+        return;
+    }
+
+    const elements = this.voiceElements || {};
+    const recordBtn = elements.recordBtn || null;
+    const indicator = elements.indicator || null;
+    const timer = elements.timer || null;
+
+    try {
+        let activeStream;
+        try {
+            activeStream = this.voiceStream && this.voiceStream.active ? this.voiceStream : await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (permissionError) {
+            if (permissionError.name === 'NotAllowedError') {
+                this.showNotification('请允许访问麦克风以录制语音', 'error');
+            } else if (permissionError.name === 'NotFoundError') {
+                this.showNotification('未找到可用的麦克风设备', 'error');
+            } else {
+                this.showNotification('无法访问麦克风: ' + (permissionError.message || '未知错误'), 'error');
+            }
+            throw permissionError;
+        }
+        this.voiceStream = activeStream;
+
+        const options = {};
+        if (window.MediaRecorder && typeof MediaRecorder.isTypeSupported === 'function') {
+            // 尝试多种音频格式，优先选择兼容性最好的
+            const supportedTypes = [
+                'audio/mp4',              // MP4音频 - 最广泛支持
+                'audio/mpeg',             // MP3 - 广泛支持
+                'audio/ogg;codecs=opus',  // OGG Opus - 高质量
+                'audio/ogg',              // OGG - 较好支持
+                'audio/webm;codecs=opus', // WebM Opus - 现代浏览器
+                'audio/webm'              // WebM - 备选
+            ];
+            
+            for (const type of supportedTypes) {
+                if (MediaRecorder.isTypeSupported(type)) {
+                    options.mimeType = type;
+                    console.log('Using audio format:', type);
+                    break;
+                }
+            }
+        }
+
+        const recorder = Object.keys(options).length > 0 ? new MediaRecorder(activeStream, options) : new MediaRecorder(activeStream);
+        this.voiceRecorder = recorder;
+        this.voiceChunks = [];
+        this.voiceSendOnStop = true;
+
+        recorder.addEventListener('dataavailable', (event) => {
+            if (event.data && event.data.size > 0) {
+                this.voiceChunks.push(event.data);
+            }
+        });
+
+        recorder.addEventListener('stop', () => {
+            this.handleVoiceRecorderStop().catch((err) => {
+                console.error('handleVoiceRecorderStop failed:', err);
+            });
+        });
+
+        recorder.addEventListener('error', (event) => {
+            console.error('MediaRecorder error:', event.error || event);
+            this.showNotification('录音设备错误: ' + ((event.error && event.error.message) ? event.error.message : '未知错误'), 'error');
+            this.voiceSendOnStop = false;
+            try {
+                recorder.stop();
+            } catch (_) {}
+            this.voiceRecorder = null;
+            this.voiceChunks = [];
+            if (this.voiceRecordingTimer) {
+                clearInterval(this.voiceRecordingTimer);
+                this.voiceRecordingTimer = null;
+            }
+            this.cleanupVoiceStream();
+            this.resetVoiceUI();
+        });
+
+        this.voiceRecordingStart = Date.now();
+        if (this.voiceRecordingTimer) {
+            clearInterval(this.voiceRecordingTimer);
+        }
+        this.voiceRecordingTimer = setInterval(() => this.updateVoiceTimer(), 250);
+        this.updateVoiceTimer();
+
+        if (indicator) {
+            indicator.style.display = 'flex';
+        }
+        if (timer) {
+            timer.textContent = '00:00';
+        }
+        if (recordBtn) {
+            recordBtn.disabled = false;
+            recordBtn.classList.add('recording');
+            // 使用 innerHTML 保持SVG图标
+            recordBtn.innerHTML = `
+                <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M6,6H18V18H6V6Z"/>
+                </svg>
+                停止
+            `;
+        }
+
+        recorder.start();
+    } catch (error) {
+        console.error('startVoiceRecording failed:', error);
+        this.showNotification('语音录制失败: ' + (error && error.message ? error.message : String(error)), 'error');
+        this.cleanupVoiceStream();
+        this.resetVoiceUI();
+    }
+};
+
+SecureTransferApp.prototype.stopVoiceRecording = function(send = true) {
+    this.voiceSendOnStop = !!send;
+
+    const elements = this.voiceElements || {};
+    const recordBtn = elements.recordBtn || null;
+    if (recordBtn) {
+        recordBtn.disabled = true;
+        // 使用 innerHTML 保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12,4V2A10,10 0 0,0 2,12H4A8,8 0 0,1 12,4Z"/>
+            </svg>
+            处理中...
+        `;
+    }
+
+    if (this.voiceRecorder && this.voiceRecorder.state === 'recording') {
+        try {
+            this.voiceRecorder.stop();
+        } catch (error) {
+            console.error('stopVoiceRecording failed:', error);
+            this.voiceSendOnStop = false;
+            this.cleanupVoiceStream();
+            this.resetVoiceUI();
+        }
+    } else {
+        this.handleVoiceRecorderStop().catch((err) => {
+            console.error('handleVoiceRecorderStop failed:', err);
+        });
+    }
+};
+
+SecureTransferApp.prototype.cancelVoiceRecording = function() {
+    this.voiceSendOnStop = false;
+
+    if (this.voiceRecorder && this.voiceRecorder.state === 'recording') {
+        try {
+            this.voiceRecorder.stop();
+        } catch (error) {
+            console.error('cancelVoiceRecording failed:', error);
+        }
+    } else {
+        this.voiceChunks = [];
+        this.cleanupVoiceStream();
+        this.resetVoiceUI();
+    }
+
+    this.showNotification('已取消语音录制', 'info');
+};
+
+SecureTransferApp.prototype.handleVoiceRecorderStop = async function() {
+    if (this.voiceRecordingTimer) {
+        clearInterval(this.voiceRecordingTimer);
+        this.voiceRecordingTimer = null;
+    }
+
+    const elements = this.voiceElements || {};
+    const indicator = elements.indicator || null;
+    const timer = elements.timer || null;
+    const recordBtn = elements.recordBtn || null;
+
+    const durationMs = this.voiceRecordingStart ? Date.now() - this.voiceRecordingStart : 0;
+    const durationSeconds = Math.max(0, Math.round(durationMs / 1000));
+    this.voiceRecordingStart = null;
+
+    if (indicator) {
+        indicator.style.display = 'none';
+    }
+    if (timer) {
+        timer.textContent = this.formatVoiceDuration(durationSeconds);
+    }
+
+    const chunks = this.voiceChunks.slice();
+    this.voiceChunks = [];
+    const sendVoice = this.voiceSendOnStop === true;
+    this.voiceSendOnStop = false;
+    const recorder = this.voiceRecorder || null;
+    this.voiceRecorder = null;
+
+    if (!sendVoice) {
+        if (recordBtn) {
+            recordBtn.disabled = false;
+        }
+        this.resetVoiceUI();
+        this.cleanupVoiceStream();
+        return;
+    }
+
+    if (durationSeconds < 1 || chunks.length === 0) {
+        this.showNotification('录音时间太短', 'warning');
+        if (recordBtn) {
+            recordBtn.disabled = false;
+        }
+        this.resetVoiceUI();
+        this.cleanupVoiceStream();
+        return;
+    }
+
+    if (recordBtn) {
+        recordBtn.disabled = true;
+        // 使用 innerHTML 保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20Z"/>
+            </svg>
+            上传中...
+        `;
+    }
+
+    try {
+        let mimeType = 'audio/webm';
+        if (recorder && recorder.mimeType) {
+            mimeType = recorder.mimeType;
+        } else if (chunks[0] && chunks[0].type) {
+            mimeType = chunks[0].type;
+        }
+
+        const blob = new Blob(chunks, { type: mimeType });
+        
+        // 根据MIME类型确定文件扩展名
+        let extension = 'webm';
+        if (mimeType.includes('ogg')) {
+            extension = 'ogg';
+        } else if (mimeType.includes('mp4')) {
+            extension = 'mp4';
+        } else if (mimeType.includes('mpeg')) {
+            extension = 'mp3';
+        } else if (mimeType.includes('wav')) {
+            extension = 'wav';
+        }
+        
+        const fileName = `voice-${Date.now()}.${extension}`;
+        
+        // 确保blob有内容
+        if (!blob || blob.size === 0) {
+            throw new Error('录音数据为空');
+        }
+        
+        console.log('Creating voice file:', {
+            fileName: fileName,
+            blobSize: blob.size,
+            blobType: blob.type,
+            mimeType: mimeType
+        });
+        
+        let voiceFile;
+        try {
+            // 尝试创建File对象
+            voiceFile = new File([blob], fileName, { 
+                type: blob.type || mimeType,
+                lastModified: Date.now()
+            });
+            console.log('File object created successfully:', voiceFile.name, voiceFile.size);
+        } catch (fileError) {
+            console.warn('Failed to create File object, using Blob fallback:', fileError);
+            // 如果File构造函数不支持，使用Blob作为备用
+            voiceFile = new Blob([blob], { type: blob.type || mimeType });
+            
+            // 手动添加文件属性
+            try {
+                Object.defineProperty(voiceFile, 'name', { 
+                    value: fileName, 
+                    writable: false, 
+                    enumerable: true 
+                });
+                Object.defineProperty(voiceFile, 'lastModified', { 
+                    value: Date.now(), 
+                    writable: false, 
+                    enumerable: true 
+                });
+            } catch (defineErr) {
+                console.warn('Failed to define file properties:', defineErr);
+                // 最后的备用方案
+                voiceFile.name = fileName;
+                voiceFile.lastModified = Date.now();
+            }
+        }
+
+        // 检查房间ID
+        if (!this.currentRoom) {
+            throw new Error('请先加入房间');
+        }
+        
+        console.log('Uploading voice file:', {
+            fileName: voiceFile.name,
+            fileSize: voiceFile.size,
+            fileType: voiceFile.type,
+            duration: durationSeconds,
+            room: this.currentRoom
+        });
+
+        const uploadResult = await this.uploadFile(voiceFile, {
+            isVoice: true,
+            duration: durationSeconds,
+            mime: blob.type || mimeType
+        });
+        
+        // 额外确保语音消息ID被记录
+        if (uploadResult && uploadResult.data && uploadResult.data.id) {
+            if (!this._ownMessageIds) {
+                this._ownMessageIds = new Set();
+            }
+            this._ownMessageIds.add(uploadResult.data.id);
+            console.log('Voice message ID recorded:', uploadResult.data.id);
+        }
+    } catch (error) {
+        console.error('Failed to send voice message:', error);
+        this.showNotification('语音发送失败: ' + (error && error.message ? error.message : String(error)), 'error');
+    } finally {
+        if (recordBtn) {
+            recordBtn.disabled = false;
+        }
+        this.resetVoiceUI();
+        this.cleanupVoiceStream();
+    }
+};
+
+SecureTransferApp.prototype.resetVoiceUI = function() {
+    const elements = this.voiceElements || {};
+    const indicator = elements.indicator || null;
+    const timer = elements.timer || null;
+    const recordBtn = elements.recordBtn || null;
+    const initialLabel = elements.initialLabel && elements.initialLabel.length > 0 ? elements.initialLabel : '语音';
+
+    if (indicator) {
+        indicator.style.display = 'none';
+    }
+
+    if (timer) {
+        timer.textContent = '00:00';
+    }
+
+    if (recordBtn) {
+        recordBtn.disabled = false;
+        recordBtn.classList.remove('recording');
+        recordBtn.title = '';
+        
+        // 使用 innerHTML 而不是 textContent 来保持SVG图标
+        recordBtn.innerHTML = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+            </svg>
+            ${initialLabel}
+        `;
+    }
+};
+
+SecureTransferApp.prototype.updateVoiceTimer = function() {
+    if (!this.voiceRecordingStart) {
+        return;
+    }
+
+    const elements = this.voiceElements || {};
+    const timer = elements.timer || null;
+    if (!timer) {
+        return;
+    }
+
+    const elapsed = Math.max(0, Math.round((Date.now() - this.voiceRecordingStart) / 1000));
+    timer.textContent = this.formatVoiceDuration(elapsed);
+};
+
+SecureTransferApp.prototype.cleanupVoiceStream = function() {
+    if (this.voiceStream) {
+        try {
+            this.voiceStream.getTracks().forEach((track) => track.stop());
+        } catch (error) {
+            console.warn('Failed to stop voice stream tracks:', error);
+        }
+    }
+    this.voiceStream = null;
+};
+
+SecureTransferApp.prototype.formatVoiceDuration = function(seconds) {
+    // 增强的容错处理
+    let total = 0;
+    
+    if (seconds !== undefined && seconds !== null) {
+        const parsed = Number(seconds);
+        if (!isNaN(parsed) && parsed >= 0) {
+            total = Math.floor(parsed);
+        }
+    }
+    
+    // 处理超长时长（超过99分钟显示小时）
+    if (total >= 3600) {
+        const hours = Math.floor(total / 3600);
+        const mins = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+    }
+    
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    const paddedMins = mins.toString().padStart(2, '0');
+    const paddedSecs = secs.toString().padStart(2, '0');
+    return paddedMins + ':' + paddedSecs;
+};
+
+// 新增：将语音消息泡泡转换为音频播控组件
+SecureTransferApp.prototype.transformToAudioPlayer = function(messageBubble, audioEl, fileInfo, cleanupCallback) {
+    try {
+        if (!messageBubble || !audioEl) {
+            console.warn('transformToAudioPlayer: missing required parameters');
+            return;
+        }
+
+        const bubbleContent = messageBubble.querySelector('.file-bubble-content');
+        const bubbleActions = messageBubble.querySelector('.bubble-actions');
+        
+        if (!bubbleContent || !bubbleActions) {
+            console.warn('transformToAudioPlayer: missing bubble elements');
+            return;
+        }
+
+        console.log('Transforming voice bubble to audio player...');
+
+        // 检查音频是否正在播放
+        const playIconMarkup = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
+            </svg>
+        `;
+        const pauseIconMarkup = `
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M14,19H18V5H14M6,19H10V5H6V19Z"/>
+            </svg>
+        `;
+
+        const duration = audioEl.duration || 0;
+        const durationText = this.formatDuration(duration);
+        const isPlaying = !(audioEl.paused || audioEl.ended);
+        const statusText = audioEl.ended
+            ? '播放结束'
+            : (isPlaying ? '正在播放' : (audioEl.currentTime > 0 ? '已暂停' : '准备播放'));
+        const controlIconMarkup = isPlaying ? pauseIconMarkup : playIconMarkup;
+
+        bubbleActions.style.display = 'none';
+
+        const existingPlayer = bubbleContent.querySelector('.audio-player-container');
+        if (existingPlayer) {
+            const statusEl = existingPlayer.querySelector('.audio-player-status');
+            const totalTimeEl = existingPlayer.querySelector('.audio-total-time');
+            const pauseBtn = existingPlayer.querySelector('.pause-btn');
+            if (statusEl) statusEl.textContent = statusText;
+            if (totalTimeEl) totalTimeEl.textContent = durationText;
+            if (pauseBtn) pauseBtn.innerHTML = controlIconMarkup;
+            return;
+        }
+        
+        // 创建完整的音频播控界面
+        const playerHTML = `
+            <div class="audio-player-container">
+                <div class="audio-player-header">
+                    <div class="audio-player-info">
+                        <svg class="audio-player-icon" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 8a1 1 0 0 0-1 1v1a7 7 0 0 0 6 6.92V22h2v-2.08A7 7 0 0 0 20 13v-1a1 1 0 0 0-1-1h-1v2a6 6 0 1 1-12 0v-2Z"/>
+                        </svg>
+                        <div class="audio-player-details">
+                            <div class="audio-player-title">语音消息</div>
+                            <div class="audio-player-status">${statusText}</div>
+                        </div>
+                    </div>
+                    <button type="button" class="audio-close-btn" title="关闭播放">
+                        <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"/>
+                        </svg>
+                    </button>
+                </div>
+                <div class="audio-progress-section">
+                    <div class="audio-progress-bar">
+                        <div class="audio-progress-fill"></div>
+                        <div class="audio-progress-handle"></div>
+                    </div>
+                    <div class="audio-time-display">
+                        <span class="audio-current-time">00:00</span>
+                        <span class="audio-total-time">${durationText}</span>
+                    </div>
+                </div>
+                <div class="audio-controls">
+                    <button type="button" class="audio-control-btn pause-btn">
+                        ${controlIconMarkup}
+                    </button>
+                </div>
+            </div>
+        `;
+
+        // 替换整个泡泡内容
+        bubbleContent.innerHTML = playerHTML;
+        bubbleActions.style.display = 'none'; // 隐藏原始操作区域
+
+        // 获取控制元素
+        const progressBar = bubbleContent.querySelector('.audio-progress-bar');
+        const progressFill = bubbleContent.querySelector('.audio-progress-fill');
+        const progressHandle = bubbleContent.querySelector('.audio-progress-handle');
+        const currentTimeEl = bubbleContent.querySelector('.audio-current-time');
+        const pauseBtn = bubbleContent.querySelector('.pause-btn');
+        const closeBtn = bubbleContent.querySelector('.audio-close-btn');
+
+        // 绑定暂停/播放按钮
+        if (pauseBtn) {
+            pauseBtn.addEventListener('click', () => {
+                if (audioEl.paused) {
+                    if (audioEl.ended) {
+                        audioEl.currentTime = 0;
+                    }
+                    // 恢复播放
+                    const playPromise = audioEl.play();
+                    if (playPromise !== undefined) {
+                        playPromise.then(() => {
+                            audioEl.dataset.state = 'playing';
+                            pauseBtn.innerHTML = pauseIconMarkup;
+                            const statusEl = bubbleContent.querySelector('.audio-player-status');
+                            if (statusEl) statusEl.textContent = '正在播放';
+                        }).catch(error => {
+                            console.error('Resume play failed:', error);
+                            // 播放失败时退出播放界面
+                            cleanupCallback();
+                        });
+                    } else {
+                        // 旧版浏览器
+                        audioEl.dataset.state = 'playing';
+                        pauseBtn.innerHTML = pauseIconMarkup;
+                        const statusEl = bubbleContent.querySelector('.audio-player-status');
+                        if (statusEl) statusEl.textContent = '正在播放';
+                    }
+                } else {
+                    // 暂停播放（不退出播放界面）
+                    audioEl.pause();
+                    audioEl.dataset.state = 'paused';
+                    pauseBtn.innerHTML = playIconMarkup;
+                    const statusEl = bubbleContent.querySelector('.audio-player-status');
+                    if (statusEl) statusEl.textContent = '已暂停';
+                }
+            });
+        }
+
+        // 绑定关闭按钮
+        if (closeBtn && typeof cleanupCallback === 'function') {
+            closeBtn.addEventListener('click', () => {
+                console.log('Close button clicked');
+                cleanupCallback();
+            });
+        }
+
+        // 绑定进度条点击
+        if (progressBar) {
+            progressBar.addEventListener('click', (e) => {
+                const rect = progressBar.getBoundingClientRect();
+                const clickX = e.clientX - rect.left;
+                const percentage = Math.max(0, Math.min(1, clickX / rect.width));
+                const newTime = percentage * audioEl.duration;
+                audioEl.currentTime = newTime;
+            });
+        }
+
+        // 更新进度条函数
+        const updateProgress = () => {
+            if (audioEl.duration && progressFill && progressHandle && currentTimeEl) {
+                const percentage = (audioEl.currentTime / audioEl.duration) * 100;
+                progressFill.style.width = percentage + '%';
+                progressHandle.style.left = percentage + '%';
+                currentTimeEl.textContent = this.formatDuration(audioEl.currentTime);
+            }
+        };
+
+        // 绑定时间更新事件
+        audioEl.ontimeupdate = updateProgress;
+        
+        // 初始更新
+        updateProgress();
+
+        console.log('Audio player transformation completed successfully');
+        
+    } catch (error) {
+        console.error('Error in transformToAudioPlayer:', error);
+    }
+};
+
+// 新增：获取语音消息的友好显示名称
+SecureTransferApp.prototype.getVoiceDisplayName = function(fileInfo) {
+    // 始终返回友好的显示名称，不显示技术格式
+    if (!fileInfo) {
+        return '语音消息';
+    }
+    
+    // 检查是否有自定义名称（但排除技术格式名称）
+    const name = fileInfo.name || '';
+    const filename = fileInfo.filename || '';
+    
+    // 技术格式名称列表
+    const technicalFormats = [
+        'webm', 'ogg', 'mp3', 'wav', 'mp4', 'm4a', 'aac',
+        'voice.webm', 'voice.ogg', 'voice.mp3', 'voice.wav',
+        'audio.webm', 'audio.ogg', 'audio.mp3', 'audio.wav'
+    ];
+    
+    // 检查名称是否为技术格式
+    const isNameTechnical = technicalFormats.some(format => 
+        name.toLowerCase() === format || 
+        name.toLowerCase().endsWith('.' + format) ||
+        name.toLowerCase().startsWith('voice-') ||
+        name.toLowerCase().startsWith('audio-')
+    );
+    
+    const isFilenameTechnical = technicalFormats.some(format => 
+        filename.toLowerCase().includes(format)
+    );
+    
+    // 如果名称不是技术格式且有意义，使用它
+    if (name && !isNameTechnical && name.length > 0 && name !== filename) {
+        return name;
+    }
+    
+    // 否则返回默认的友好名称
+    return '语音消息';
+};
+
+// 新增：格式化音频时长
+SecureTransferApp.prototype.formatDuration = function(seconds) {
+    if (!seconds || isNaN(seconds) || !isFinite(seconds)) {
+        return '00:00';
+    }
+    
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+};
+
+SecureTransferApp.prototype.getAudioErrorMessage = function(errorCode) {
+    const errorMessages = {
+        1: 'MEDIA_ERR_ABORTED - 播放被中止',
+        2: 'MEDIA_ERR_NETWORK - 网络错误',
+        3: 'MEDIA_ERR_DECODE - 解码错误',
+        4: 'MEDIA_ERR_SRC_NOT_SUPPORTED - 不支持的音频格式'
+    };
+    return errorMessages[errorCode] || '未知播放错误';
+};
+
+// 新增：检测浏览器音频支持情况
+SecureTransferApp.prototype.detectAudioSupport = function() {
+    if (this._audioSupportCache) {
+        return this._audioSupportCache;
+    }
+    
+    const testAudio = document.createElement('audio');
+    const formats = [
+        'audio/webm',
+        'audio/webm;codecs=opus',
+        'audio/ogg',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+        'audio/mpeg',
+        'audio/wav'
+    ];
+    
+    const support = {};
+    formats.forEach(format => {
+        const canPlay = testAudio.canPlayType(format);
+        support[format] = canPlay;
+        console.log(`Audio support - ${format}: ${canPlay}`);
+    });
+    
+    this._audioSupportCache = support;
+    return support;
+};
+
+// 新增：获取最佳支持的音频格式
+SecureTransferApp.prototype.getBestAudioFormat = function(originalMime) {
+    const support = this.detectAudioSupport();
+    
+    // 如果原始格式有很好的支持，优先使用
+    if (originalMime && support[originalMime] === 'probably') {
+        console.log(`Using original format (probably supported): ${originalMime}`);
+        return originalMime;
+    }
+    
+    // 按兼容性和质量排序的优先级列表
+    const priorities = [
+        { format: 'audio/wav', score: 10 },           // 最广泛支持，无损
+        { format: 'audio/mpeg', score: 9 },           // MP3，广泛支持，有损但兼容性好
+        { format: 'audio/mp4', score: 8 },            // MP4音频，现代浏览器支持好
+        { format: originalMime, score: 7 },           // 原始格式
+        { format: 'audio/ogg', score: 6 },            // OGG，开源格式
+        { format: 'audio/webm', score: 5 },           // WebM，现代格式但兼容性一般
+        { format: 'audio/webm;codecs=opus', score: 4 },
+        { format: 'audio/ogg;codecs=opus', score: 3 }
+    ];
+    
+    // 过滤掉重复的格式并按支持度排序
+    const uniqueFormats = [];
+    const seen = new Set();
+    
+    for (const item of priorities) {
+        if (item.format && !seen.has(item.format)) {
+            seen.add(item.format);
+            const supportLevel = support[item.format] || '';
+            uniqueFormats.push({
+                format: item.format,
+                score: item.score,
+                support: supportLevel,
+                priority: supportLevel === 'probably' ? 100 : (supportLevel === 'maybe' ? 50 : 0)
+            });
+        }
+    }
+    
+    // 按优先级排序（支持度 + 格式质量分数）
+    uniqueFormats.sort((a, b) => (b.priority + b.score) - (a.priority + a.score));
+    
+    console.log('Audio format candidates:', uniqueFormats);
+    
+    // 返回最佳格式
+    const bestFormat = uniqueFormats[0];
+    if (bestFormat && bestFormat.priority > 0) {
+        console.log(`Best audio format: ${bestFormat.format} (support: ${bestFormat.support})`);
+        return bestFormat.format;
+    }
+    
+    // 如果都不支持，返回WAV作为最后备选
+    console.log('No supported audio format found, using WAV as fallback');
+    return 'audio/wav';
+};
+
+// 新增：验证音频数据完整性
+SecureTransferApp.prototype.validateAudioData = function(blob, expectedMime) {
+    if (!blob || blob.size === 0) {
+        return { valid: false, error: '音频数据为空' };
+    }
+    
+    // 检查最小文件大小（音频文件通常至少几KB）
+    if (blob.size < 100) {
+        return { valid: false, error: '音频文件太小，可能损坏' };
+    }
+    
+    // 检查MIME类型
+    const actualMime = blob.type;
+    if (!actualMime && !expectedMime) {
+        return { valid: false, error: '无法确定音频格式' };
+    }
+    
+    // 检查是否为音频MIME类型
+    const mimeToCheck = actualMime || expectedMime;
+    if (mimeToCheck && !mimeToCheck.startsWith('audio/') && mimeToCheck !== 'application/octet-stream') {
+        return { valid: false, error: `不是音频格式: ${mimeToCheck}` };
+    }
+    
+    return { valid: true };
+};
+
+SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, fileInfo) {
+    const voiceRoom=this.currentRoom;
+    if (!button || !audioEl || !fileInfo) {
+        return;
+    }
+
+    const playLabel = button.dataset.playLabel || button.textContent.trim() || 'Play';
+    const stopLabel = button.dataset.stopLabel || 'Stop';
+    button.dataset.playLabel = playLabel;
+    button.dataset.stopLabel = stopLabel;
+
+    // 获取消息泡泡容器
+    const messageBubble = button.closest('.message-bubble');
+    const bubbleContent = messageBubble ? messageBubble.querySelector('.file-bubble-content') : null;
+    const bubbleActions = messageBubble ? messageBubble.querySelector('.bubble-actions') : null;
+    
+    // 保存原始内容
+    let originalBubbleContent = null;
+    let originalBubbleActions = null;
+    if (bubbleContent) {
+        originalBubbleContent = bubbleContent.innerHTML;
+    }
+    if (bubbleActions) {
+        originalBubbleActions = bubbleActions.innerHTML;
+    }
+
+    const cleanup = () => {
+        audioEl.onended = null;
+        audioEl.onpause = null;
+        audioEl.onerror = null;
+        audioEl.onloadstart = null;
+        audioEl.oncanplay = null;
+        audioEl.ontimeupdate = null;
+        if (audioEl.dataset.objectUrl) {
+            URL.revokeObjectURL(audioEl.dataset.objectUrl);
+            audioEl.removeAttribute('data-object-url');
+        }
+        audioEl.dataset.state = 'stopped';
+        if (!audioEl.paused) {
+            try {
+                audioEl.pause();
+            } catch (_) {}
+        }
+        try {
+            audioEl.currentTime = 0;
+        } catch (_) {}
+        audioEl.removeAttribute('src');
+        audioEl.style.display = 'none';
+        
+        // 恢复原始泡泡内容
+        if (bubbleContent && originalBubbleContent) {
+            bubbleContent.innerHTML = originalBubbleContent;
+        }
+        if (bubbleActions && originalBubbleActions) {
+            bubbleActions.innerHTML = originalBubbleActions;
+            bubbleActions.style.display = ''; // 确保显示操作区域
+            
+            // 重新绑定播放按钮事件
+            const newPlayBtn = bubbleActions.querySelector('.voice-play-btn');
+            const newAudioEl = bubbleActions.querySelector('.voice-audio');
+            if (newPlayBtn && newAudioEl) {
+                newPlayBtn.addEventListener('click', () => this.playVoiceMessage(newPlayBtn, newAudioEl, fileInfo));
+            }
+        }
+        
+        // 标记为已播放过的泡泡
+        if (messageBubble) {
+            messageBubble.classList.add('voice-played');
+        }
+    };
+
+    if (audioEl.dataset.state === 'playing') {
+        audioEl.pause();
+        audioEl.dataset.state = 'paused';
+        if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+            this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+        }
+        return;
+    }
+
+    button.disabled = true;
+    button.textContent = 'Loading...';
+    audioEl.dataset.state = 'loading';
+    if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+        this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+    }
+
+    try {
+        let blob = this.voiceCache ? this.voiceCache.get(fileInfo.filename) : null;
+        let responseContentType = null; // 在外部定义变量
+        
+        if (!blob) {
+            const downloadUrl = this.getApiUrl('download.php') + `?room=${encodeURIComponent(this.currentRoom)}&file=${encodeURIComponent(fileInfo.filename)}`;
+            console.log('Downloading audio from:', downloadUrl);
+            
+            // 改进的fetch配置，处理CORS和缓存问题
+            const response = await fetch(downloadUrl, {
+                method: 'GET',
+                mode: 'cors', // 明确设置CORS模式
+                cache: 'no-cache',
+                credentials: 'same-origin', // 包含同源凭据
+                headers: {
+                    'Accept': 'audio/*, application/octet-stream, */*',
+                    'Cache-Control': 'no-cache'
+                }
+            });
+            
+            if (!response.ok) {
+                const errorText = await response.text().catch(() => '');
+                throw new Error(`Download failed: ${response.status} ${response.statusText}${errorText ? ' - ' + errorText : ''}`);
+            }
+
+            // 检查响应的Content-Type和其他重要头部
+            responseContentType = response.headers.get('Content-Type');
+            const contentLength = response.headers.get('Content-Length');
+            const accessControlHeaders = {
+                'Access-Control-Allow-Origin': response.headers.get('Access-Control-Allow-Origin'),
+                'Access-Control-Allow-Methods': response.headers.get('Access-Control-Allow-Methods'),
+                'Access-Control-Allow-Headers': response.headers.get('Access-Control-Allow-Headers')
+            };
+            
+            console.log('Server response headers:', {
+                'Content-Type': responseContentType,
+                'Content-Length': contentLength,
+                'CORS': accessControlHeaders
+            });
+            
+            // 验证响应内容
+            if (contentLength && parseInt(contentLength) === 0) {
+                throw new Error('服务器返回空文件');
+            }
+
+            if (fileInfo.encrypted && window.encryption && window.encryption.isSupported && window.encryption.roomKey) {
+                const buffer = await response.arrayBuffer();
+                console.log('Downloaded encrypted buffer size:', buffer.byteLength);
+                const encryptedBlob = new Blob([buffer], { type: 'application/octet-stream' });
+                blob = await window.encryption.decryptFile(encryptedBlob, fileInfo.name || 'voice');
+                console.log('Decrypted blob:', blob ? `${blob.size} bytes, type: ${blob.type}` : 'null');
+            } else {
+                blob = await response.blob();
+                console.log('Downloaded blob:', blob ? `${blob.size} bytes, type: ${blob.type}` : 'null');
+            }
+
+            if (!blob) {
+                throw new Error('Unable to decode voice message');
+            }
+
+            if (this.voiceCache) {
+                this.voiceCache.set(fileInfo.filename, blob);
+            }
+        }
+
+        // 如果blob没有正确的MIME类型，尝试从响应头或fileInfo中获取
+        if (!blob.type || blob.type === 'application/octet-stream') {
+            let correctMimeType = responseContentType;
+            if (!correctMimeType || correctMimeType === 'application/octet-stream') {
+                correctMimeType = fileInfo.mime || fileInfo.type || 'audio/webm';
+            }
+            console.log('Correcting blob MIME type to:', correctMimeType);
+            blob = new Blob([blob], { type: correctMimeType });
+        }
+
+        // 智能音频格式处理
+        let originalMimeType = blob.type;
+        if (!originalMimeType || originalMimeType === 'application/octet-stream') {
+            // 尝试从 fileInfo 获取 MIME 类型
+            originalMimeType = fileInfo.mime || fileInfo.type || 'audio/webm';
+        }
+
+        console.log('=== 音频播放调试信息 ===');
+        console.log('Original MIME type:', originalMimeType);
+        console.log('Blob size:', blob.size);
+        console.log('FileInfo:', fileInfo);
+        console.log('Response Content-Type:', responseContentType);
+
+        // 使用智能格式检测获取最佳支持的格式
+        const bestMimeType = this.getBestAudioFormat(originalMimeType);
+        console.log('Selected best format:', bestMimeType);
+
+        // 验证音频数据完整性
+        const validation = this.validateAudioData(blob, originalMimeType);
+        if (!validation.valid) {
+            throw new Error(validation.error);
+        }
+        
+        // 创建优化的blob，确保正确的MIME类型
+        const finalBlob = new Blob([blob], { type: bestMimeType });
+        
+        // 再次验证最终的blob
+        if (!finalBlob || finalBlob.size === 0) {
+            throw new Error('音频数据处理后无效');
+        }
+
+        if(voiceRoom!==this.currentRoom || !audioEl.isConnected) {cleanup();return;}
+        const objectUrl = URL.createObjectURL(finalBlob);
+        audioEl.dataset.objectUrl = objectUrl;
+        audioEl.dataset.state = 'loading';
+        
+        // 重置重试计数
+        audioEl.dataset.retryCount = '0';
+        
+        // 配置音频元素以提高兼容性
+        audioEl.crossOrigin = 'anonymous'; // 处理CORS问题
+        audioEl.preload = 'metadata'; // 预加载元数据
+        audioEl.controls = false; // 确保不显示默认控件
+        
+        // 添加音频格式支持检测
+        console.log('Audio element canPlayType results:');
+        console.log('- Original format:', audioEl.canPlayType(originalMimeType));
+        console.log('- Best format:', audioEl.canPlayType(bestMimeType));
+        console.log('- WAV:', audioEl.canPlayType('audio/wav'));
+        console.log('- MP3:', audioEl.canPlayType('audio/mpeg'));
+        
+        // 设置错误处理，包含增强的重试机制
+        audioEl.onerror = (e) => {
+            console.error('Audio error:', e, audioEl.error);
+            
+            const retryCount = parseInt(audioEl.dataset.retryCount || '0');
+            if (retryCount < 5) { // 增加重试次数
+                audioEl.dataset.retryCount = String(retryCount + 1);
+                console.log(`Retrying audio playback (attempt ${retryCount + 1})...`);
+                
+                // 更全面的格式降级策略
+                const fallbackStrategies = [
+                    { mime: 'audio/wav', desc: 'WAV format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/mpeg', desc: 'MP3 format', crossOrigin: 'anonymous' }, 
+                    { mime: 'audio/mp4', desc: 'MP4 format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/ogg', desc: 'OGG format', crossOrigin: 'anonymous' },
+                    { mime: 'audio/webm', desc: 'WebM format', crossOrigin: null },
+                    { mime: '', desc: 'No MIME type', crossOrigin: null } // 最后尝试不设置MIME类型
+                ];
+                
+                const strategy = fallbackStrategies[retryCount] || fallbackStrategies[fallbackStrategies.length - 1];
+                console.log(`Trying fallback strategy ${retryCount + 1}: ${strategy.desc}`);
+                
+                // 创建新的blob，如果是最后一次尝试则不设置MIME类型
+                const fallbackBlob = strategy.mime ? 
+                    new Blob([blob], { type: strategy.mime }) : 
+                    blob;
+                
+                // 配置CORS设置
+                if (strategy.crossOrigin !== undefined) {
+                    audioEl.crossOrigin = strategy.crossOrigin;
+                }
+                    
+                const newObjectUrl = URL.createObjectURL(fallbackBlob);
+                
+                // 清理旧的URL
+                if (audioEl.dataset.objectUrl) {
+                    URL.revokeObjectURL(audioEl.dataset.objectUrl);
+                }
+                
+                audioEl.dataset.objectUrl = newObjectUrl;
+                audioEl.src = newObjectUrl;
+                
+                // 重置音频元素状态
+                audioEl.currentTime = 0;
+                audioEl.load();
+                return;
+            }
+            
+            console.error('All audio format attempts failed');
+            
+            // 提供更详细的错误信息和建议
+            let errorMsg = '音频播放失败';
+            if (audioEl.error) {
+                const errorCode = audioEl.error.code;
+                const errorDetails = this.getAudioErrorMessage(errorCode);
+                errorMsg = `播放错误 (${errorCode}): ${errorDetails}`;
+                
+                // 根据错误类型提供具体建议
+                if (errorCode === 4) { // MEDIA_ERR_SRC_NOT_SUPPORTED
+                    errorMsg += '\n建议：尝试使用不同的浏览器或更新浏览器版本';
+                }
+            } else {
+                errorMsg = '音频格式不兼容，建议重新录制或使用其他浏览器';
+            }
+            
+            this.showNotification(errorMsg, 'error');
+            cleanup();
+        };
+
+        // 添加更多事件监听器用于调试
+        audioEl.onloadstart = () => {
+            console.log('Audio load started');
+        };
+        
+        audioEl.onloadedmetadata = () => {
+            console.log('Audio metadata loaded, duration:', audioEl.duration);
+            if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+            }
+        };
+        
+        audioEl.onloadeddata = () => {
+            console.log('Audio data loaded');
+        };
+        
+        // 设置加载完成处理
+        audioEl.oncanplay = () => {
+            console.log('Audio can play, duration:', audioEl.duration, 'readyState:', audioEl.readyState);
+            if (audioEl.dataset.state === 'loading') {
+                audioEl.dataset.state = 'playing';
+                audioEl.style.display = 'block';
+                button.textContent = stopLabel;
+                
+                audioEl.onended = () => {
+                    console.log('Audio playback ended naturally');
+                    audioEl.dataset.state = 'paused';
+                    if (messageBubble) {
+                        messageBubble.classList.add('voice-played');
+                    }
+                    if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                        this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                    }
+                };
+                // 移除自动cleanup的onpause事件，让用户手动控制暂停
+                audioEl.onpause = null;
+                
+                // 添加播放前的额外检查
+                const canPlayPromise = audioEl.play();
+                if (canPlayPromise !== undefined) {
+                    canPlayPromise.then(() => {
+                        console.log('Audio playback started successfully');
+                        // 播放成功后进行UI转换
+                    try {
+                                if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                                    this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                                }
+                    } catch (transformError) {
+                        console.warn('Failed to transform to audio player:', transformError);
+                    }
+                    }).catch(playError => {
+                        console.error('Play promise rejected:', playError);
+                        
+                        // 根据错误类型提供具体的解决建议
+                        let errorMsg = '播放失败';
+                        if (playError.name === 'NotAllowedError') {
+                            errorMsg = '播放被阻止，请点击页面后重试';
+                        } else if (playError.name === 'NotSupportedError') {
+                            errorMsg = '音频格式不支持，尝试重新录制';
+                        } else if (playError.name === 'AbortError') {
+                            errorMsg = '播放被中断';
+                        } else {
+                            errorMsg = '播放失败: ' + (playError.message || '未知错误');
+                        }
+                        
+                        this.showNotification(errorMsg, 'error');
+                        cleanup();
+                    });
+                } else {
+                    // 旧版浏览器的兼容处理
+                    console.log('Audio play() does not return a promise (legacy browser)');
+                        try {
+                            if (messageBubble && typeof this.transformToAudioPlayer === 'function') {
+                                this.transformToAudioPlayer(messageBubble, audioEl, fileInfo, cleanup);
+                            }
+                        } catch (transformError) {
+                            console.warn('Failed to transform to audio player:', transformError);
+                        }
+                }
+            }
+        };
+
+        // 在设置源之前，检查浏览器兼容性并给出提示
+        const audioSupport = this.detectAudioSupport();
+        const hasAnySupport = Object.values(audioSupport).some(support => support === 'probably' || support === 'maybe');
+        
+        if (!hasAnySupport) {
+            console.warn('Browser has limited audio support');
+            this.showNotification('浏览器音频支持有限，可能无法播放语音消息', 'warning');
+        }
+
+        // 设置源并开始加载
+        audioEl.src = objectUrl;
+        audioEl.load(); // 强制重新加载
+    } catch (error) {
+        console.error('Failed to play voice message:', error);
+        this.showNotification('播放失败: ' + (error && error.message ? error.message : String(error)), 'error');
+        cleanup();
+    } finally {
+        button.disabled = false;
+        if (audioEl.dataset.state !== 'playing' && audioEl.dataset.state !== 'loading') {
+            cleanup();
+        }
+    }
+};
+
+let app;
+
+document.addEventListener('DOMContentLoaded', () => {
+
+    app = new SecureTransferApp();
+
+});
+
+
+
+SecureTransferApp.prototype.copyTextToClipboard = function(text) {
+
+    return navigator.clipboard.writeText(text).then(() => {
+
+        this.showNotification('房间链接已复制到剪贴板', 'success');
+
+    }).catch(err => {
+
+        console.error('复制失败:', err);
+
+        this.fallbackCopyText(text);
+
+    });
+
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// ---- Encryption controls & presence helpers ----
+
+SecureTransferApp.prototype.updateEncryptionStatus = function() {
+
+    const encryptionBtn = document.getElementById('encryptionBtn');
+    const encryptionIcon = document.getElementById('encryptionIcon');
+    const encryptionText = document.getElementById('encryptionText');
+
+    if (!encryptionBtn || !encryptionIcon || !encryptionText) {
+        return;
+    }
+
+    const encryption = window.encryption;
+    const lockedIconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
+    const unlockedIconMarkup = '<path d="M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10A2,2 0 0,1 6,8H15V6A3,3 0 0,0 12,3A3,3 0 0,0 9,6H7A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,17A2,2 0 0,0 14,15A2,2 0 0,0 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17Z"/>';
+
+    // 移除所有状态类
+    encryptionBtn.classList.remove('enabled', 'disabled');
+
+    if (!encryption || !encryption.isSupported) {
+        encryptionIcon.innerHTML = unlockedIconMarkup;
+        encryptionText.textContent = '不可用';
+        encryptionBtn.classList.add('disabled');
+        encryptionBtn.disabled = true;
+        encryptionBtn.title = '当前环境不支持加密';
+        return;
+    }
+
+    const enabled = !!(this.currentEncryption && this.currentEncryption.enabled && encryption.roomKey);
+    if (enabled) {
+        encryptionIcon.innerHTML = lockedIconMarkup;
+        encryptionText.textContent = '已加密';
+        encryptionBtn.classList.add('enabled');
+        encryptionBtn.disabled = false;
+        encryptionBtn.title = '房间加密已启用，点击切换';
+    } else {
+        encryptionIcon.innerHTML = unlockedIconMarkup;
+        encryptionText.textContent = '未加密';
+        encryptionBtn.classList.add('disabled');
+        encryptionBtn.disabled = false;
+        encryptionBtn.title = '未加密模式，点击启用加密';
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.ensureToggleE2EEButton = function() {
+    // 不再需要动态创建按钮，因为我们现在使用固定的加密按钮
+    return;
+};
+
+
+
+SecureTransferApp.prototype.clearLocalEncryption = function() {
+
+    const encryption = window.encryption;
+
+    if (encryption) {
+
+        if (typeof encryption.clearKey === 'function') {
+
+            encryption.clearKey();
+
+        } else {
+
+            encryption.roomKey = null;
+
+            if (typeof encryption.keyBase64 !== 'undefined') {
+
+                encryption.keyBase64 = null;
+
+            }
+
+        }
+
+    }
+
+    this.currentEncryption = { enabled: false, key: null };
+
+    this.updateEncryptionStatus();
+
+};
+
+
+
+SecureTransferApp.prototype.syncEncryptionState = async function(serverState) {
+
+    const encryption = window.encryption;
+
+    const nextState = (serverState && typeof serverState === 'object') ? serverState : null;
+
+    const shouldEnable = !!(nextState && nextState.enabled && nextState.key);
+
+    const incomingKey = shouldEnable ? String(nextState.key) : null;
+
+
+
+    if (!encryption || !encryption.isSupported) {
+
+        this.currentEncryption = { enabled: false, key: null };
+
+        this.updateEncryptionStatus();
+
+        return;
+
+    }
+
+
+
+    try {
+
+        if (shouldEnable) {
+
+            if (encryption.keyBase64 !== incomingKey) {
+
+                await encryption.importRoomKey(incomingKey, { roomId: this.currentRoom });
+
+            }
+
+            this.currentEncryption = { enabled: true, key: incomingKey };
+
+        } else {
+
+            if (typeof encryption.clearKey === 'function') {
+
+                encryption.clearKey();
+
+            } else {
+
+                encryption.roomKey = null;
+
+                if (typeof encryption.keyBase64 !== 'undefined') {
+
+                    encryption.keyBase64 = null;
+
+                }
+
+            }
+
+            this.currentEncryption = { enabled: false, key: null };
+
+        }
+
+    } catch (error) {
+
+        console.error('同步加密状态失败:', error);
+
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+    }
+
+
+
+    this.updateEncryptionStatus();
+
+};
+
+
+
+SecureTransferApp.prototype.getOrCreateClientId = function() {
+
+    try {
+
+        const key = `clientId-${this.currentRoom || ''}`;
+
+        let id = localStorage.getItem(key);
+
+        if (!id) {
+
+            id = Array.from(window.crypto.getRandomValues(new Uint8Array(8))).map(b => b.toString(16).padStart(2, '0')).join('');
+
+            localStorage.setItem(key, id);
+
+        }
+
+        return id;
+
+    } catch (_) {
+
+        return Math.random().toString(16).slice(2, 18);
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.getClientBaselineStorageKey = function(clientId) {
+
+    const room = this.currentRoom || '';
+
+    const id = clientId || this.clientId || '';
+
+    return `clientBaseline-${room}-${id}`;
+
+};
+
+
+
+SecureTransferApp.prototype.getStoredClientBaseline = function(clientId) {
+
+    try {
+
+        const key = this.getClientBaselineStorageKey(clientId);
+
+        const raw = localStorage.getItem(key);
+
+        if (raw === null || raw === '') {
+
+            return null;
+
+        }
+
+        const value = Number(raw);
+
+        if (Number.isNaN(value) || value < 0) {
+
+            return null;
+
+        }
+
+        return value;
+
+    } catch (_) {
+
+        return null;
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.persistClientBaseline = function(baseline, clientId) {
+
+    const value = Number(baseline);
+
+    if (Number.isNaN(value) || value < 0) {
+
+        return;
+
+    }
+
+    try {
+
+        const key = this.getClientBaselineStorageKey(clientId);
+
+        localStorage.setItem(key, String(value));
+
+    } catch (_) {}
+
+};
+
+
+
+SecureTransferApp.prototype.clearStoredClientBaseline = function(clientId) {
+
+    try {
+
+        const key = this.getClientBaselineStorageKey(clientId);
+
+        localStorage.removeItem(key);
+
+    } catch (_) {}
+
+};
+
+
+
+SecureTransferApp.prototype.updateClientBaseline = function(baseline, options = {}) {
+
+    const value = Number(baseline);
+
+    if (Number.isNaN(value) || value < 0) {
+
+        return;
+
+    }
+
+    const current = typeof this.clientJoinBaseline === 'number' ? this.clientJoinBaseline : 0;
+
+    if (current > value) {
+
+        if (options.persist !== false) {
+
+            this.persistClientBaseline(current, options.clientId);
+
+        }
+
+        return;
+
+    }
+
+    this.clientJoinBaseline = value;
+
+    if (typeof this.lastMessageId !== 'number' || this.lastMessageId < value) {
+
+        this.lastMessageId = value;
+
+    }
+
+    if (options.persist !== false) {
+
+        this.persistClientBaseline(value, options.clientId);
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.initializeClientSession = async function(options = {}) {
+
+    if (!this.currentRoom) {
+
+        return null;
+
+    }
+
+    this.clientId = this.getOrCreateClientId();
+
+    const storedBaseline = this.getStoredClientBaseline(this.clientId);
+
+    // Baselines belong to this room/client session, not the previous room.
+    // Prefer a successful presence response; local storage is an offline fallback.
+    this.clientJoinBaseline = 0;
+
+    const data = await this.registerClientPresence({
+
+        includeClients: options.includeClients !== false,
+
+        persistBaseline: options.persistBaseline !== false
+
+    });
+
+    if (!data && storedBaseline !== null) {
+
+        this.updateClientBaseline(storedBaseline, { persist: false, clientId: this.clientId });
+
+    }
+
+    return data;
+
+};
+
+
+
+SecureTransferApp.prototype.registerClientPresence = async function(options = {}) {
+
+    if (!this.currentRoom || !this.clientId) {
+
+        return null;
+
+    }
+
+    const includeClients = options.includeClients !== false;
+
+    const persistBaseline = options.persistBaseline !== false;
+
+    try {
+
+        const res = await fetch(this.getApiUrl('client-ping.php'), {
+
+            method: 'POST',
+
+            headers: { 'Content-Type': 'application/json' },
+
+            body: JSON.stringify({
+
+                room: this.currentRoom,
+
+                client_id: this.clientId,
+
+                ua: navigator.userAgent || ''
+
+            })
+
+        });
+
+        const payload = await res.json().catch(() => null);
+
+        if (!payload) {
+
+            return null;
+
+        }
+
+        if (!payload.success) {
+
+            if (payload.error === 'FORCE_DISCONNECT') {
+
+                this.handleForcedDisconnect();
+
+            }
+
+            return null;
+
+        }
+
+        const data = payload.data || {};
+
+        if (data.encryption) {
+
+            await this.syncEncryptionState(data.encryption);
+
+        }
+
+        if (data.client && typeof data.client.baseline_id === 'number') {
+
+            this.updateClientBaseline(data.client.baseline_id, {
+
+                persist: persistBaseline,
+
+                clientId: this.clientId
+
+            });
+
+        }
+
+        if (includeClients && Array.isArray(data.clients)) {
+
+            this.renderClients(data.clients);
+
+        }
+
+        return data;
+
+    } catch (error) {
+
+        console.warn('client ping failed:', error);
+
+        return null;
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.clientPing = async function() {
+
+    if (!this.currentRoom || !this.clientId) return;
+
+    await this.registerClientPresence();
+
+};
+
+
+
+SecureTransferApp.prototype.startClientHeartbeat = function() {
+
+    if (this.clientHeartbeatTimer) {
+
+        clearInterval(this.clientHeartbeatTimer);
+
+    }
+
+    this.clientPing();
+
+    this.clientHeartbeatTimer = setInterval(() => this.clientPing(), 30000);
+
+};
+
+
+
+SecureTransferApp.prototype.refreshClientsPeriodically = function() {
+
+    if (this.clientsRefreshTimer) {
+
+        clearInterval(this.clientsRefreshTimer);
+
+    }
+
+    this.clientsRefreshTimer = setInterval(() => this.loadClients(), 30000);
+
+};
+
+
+// Optimize polling and heartbeats based on page visibility and network status
+SecureTransferApp.prototype.setupLifecycleHandlers = function() {
+    const stopTimers = () => {
+        try { this.stopPolling(); } catch (_) {}
+        if (this.clientHeartbeatTimer) {
+            clearInterval(this.clientHeartbeatTimer);
+            this.clientHeartbeatTimer = null;
+        }
+        if (this.clientsRefreshTimer) {
+            clearInterval(this.clientsRefreshTimer);
+            this.clientsRefreshTimer = null;
+        }
+        // 停止客户端时长更新定时器
+        this.stopClientsTickerTimer();
+    };
+
+    const startTimers = () => {
+        if (!this.currentRoom) return;
+        try { this.startPolling(); } catch (_) {}
+        try { this.startClientHeartbeat(); } catch (_) {}
+        try { this.refreshClientsPeriodically(); } catch (_) {}
+    };
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stopTimers();
+        } else {
+            this.loadHistory(true).catch(() => {});
+            startTimers();
+        }
+    });
+
+    window.addEventListener('offline', () => {
+        stopTimers();
+        try { this.showNotification('网络已断开', 'warning'); } catch (_) {}
+    });
+
+    window.addEventListener('online', () => {
+        this.loadHistory(true).catch(() => {});
+        startTimers();
+        try { this.showNotification('网络已恢复', 'info'); } catch (_) {}
+    });
+};
+
+
+
+SecureTransferApp.prototype.loadClients = async function() {
+    const clientsRoom=this.currentRoom;
+
+    if (!this.currentRoom) return;
+
+    try {
+
+        const res = await fetch(this.getApiUrl('client-ping.php') + `?room=${encodeURIComponent(this.currentRoom)}`);
+
+        if (!res.ok) return;
+
+        const data = await res.json().catch(() => null);
+
+        if (!data || clientsRoom!==this.currentRoom) return;
+
+
+
+        if (data.success) {
+
+            if (data.data && Object.prototype.hasOwnProperty.call(data.data, 'encryption')) {
+
+                await this.syncEncryptionState(data.data.encryption);
+
+            }
+
+            if (data.data && Array.isArray(data.data.clients)) {
+
+                this.renderClients(data.data.clients);
+
+            } else {
+
+                this.renderClients([]);
+
+            }
+
+        } else if (data.error === 'FORCE_DISCONNECT') {
+
+            this.handleForcedDisconnect();
+
+        }
+
+    } catch (error) {
+
+        console.warn('loadClients failed:', error);
+
+    }
+
+};
+
+
+
+
+
+SecureTransferApp.prototype.toggleE2EE = async function() {
+
+    if (!this.currentRoom) {
+
+        this.showNotification('请先加入房间', 'warning');
+
+        return;
+
+    }
+
+    const enable = !(this.currentEncryption && this.currentEncryption.enabled);
+
+    try {
+
+        const res = await fetch(this.getApiUrl('set-encryption.php'), {
+
+            method: 'POST',
+
+            headers: { 'Content-Type': 'application/json' },
+
+            body: JSON.stringify({
+
+                room: this.currentRoom,
+
+                action: enable ? 'enable' : 'disable',
+
+                client_id: this.clientId || ''
+
+            })
+
+        });
+
+        const result = await res.json();
+
+        if (!res.ok || !result.success) {
+
+            throw new Error(result.error || '服务器错误');
+
+        }
+
+
+
+        const state = result.data ? result.data.encryption : null;
+
+        await this.syncEncryptionState(state);
+
+        this.updateURL();
+
+        const message = enable ? '已开启房间加密，房间内设备将同步使用新密钥' : '已切换为明文传输';
+
+        this.showNotification(message, enable ? 'success' : 'info');
+
+    } catch (error) {
+
+        console.error('切换加密失败:', error);
+
+        this.showNotification('切换加密失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+        this.updateEncryptionStatus();
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.handleForcedDisconnect = function() {
+
+    try {
+
+        this.showNotification('当前设备已被断开连接', 'warning');
+
+    } catch (_) {}
+
+
+
+    this.clearLocalEncryption();
+
+    this.stopPolling();
+
+    if (this.clientHeartbeatTimer) {
+
+        clearInterval(this.clientHeartbeatTimer);
+
+        this.clientHeartbeatTimer = null;
+
+    }
+
+    if (this.clientsRefreshTimer) {
+
+        clearInterval(this.clientsRefreshTimer);
+
+        this.clientsRefreshTimer = null;
+
+    }
+
+
+
+    try {
+
+        if (this.currentRoom) {
+
+            this.clearStoredClientBaseline(this.clientId);
+
+            localStorage.removeItem(`clientId-${this.currentRoom}`);
+
+        }
+
+    } catch (_) {}
+
+
+
+    setTimeout(() => {
+
+        window.location.href = window.location.pathname;
+
+    }, 1200);
+
+};
+
+
+
+SecureTransferApp.prototype.renderClients = function(clients) {
+
+    const box = document.getElementById('clientsList');
+
+    if (!box) return;
+
+
+
+    if (!Array.isArray(clients) || clients.length === 0) {
+
+        box.innerHTML = '<div class="empty-state">暂无设备</div>';
+
+        return;
+
+    }
+
+
+
+    // Use calibrated 'now' to avoid server/client clock skew
+    const now = Math.floor(Date.now() / 1000) + (this.serverTimeDeltaSec || 0);
+
+    const html = clients
+
+        .sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))
+
+        .map(client => {
+
+            const idFull = String(client.id || '');
+            // Text escaping alone does not protect quoted data attributes.
+            const idAttr = this.escapeHtml(idFull).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+            const isMe = idFull === this.clientId;
+
+            const lastSeenTs = Number(client.last_seen || now);
+            const joinedTs = Number(client.joined_at || lastSeenTs);
+            
+            // 确保时间计算的稳定性
+            let seconds = Math.max(0, now - joinedTs);
+            
+            // 防止时间跳跃导致的异常值
+            if (seconds > 86400) { // 超过24小时，可能是时间同步问题
+                seconds = Math.max(0, lastSeenTs - joinedTs);
+            }
+            
+            const rel = seconds < 60 ? `${seconds}s` : 
+                       seconds < 3600 ? `${Math.floor(seconds / 60)}m` : 
+                       `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`;
+
+            const rawUa = String(client.ua || '');
+            // Prefer specific browser tokens over the compatibility tokens in most UAs.
+            const browser = /Edg(?:e|A|iOS)?\//i.test(rawUa) ? 'Edge' :
+                /OPR\/|Opera\//i.test(rawUa) ? 'Opera' :
+                /SamsungBrowser\//i.test(rawUa) ? 'Samsung Internet' :
+                /Firefox\/|FxiOS\//i.test(rawUa) ? 'Firefox' :
+                /Chrome\/|CriOS\//i.test(rawUa) ? 'Chrome' :
+                /Safari\//i.test(rawUa) ? 'Safari' : '';
+            const os = /iPhone|iPad|iPod/i.test(rawUa) ? 'iOS' :
+                /Android/i.test(rawUa) ? 'Android' :
+                /Windows/i.test(rawUa) ? 'Windows' :
+                /CrOS/i.test(rawUa) ? 'ChromeOS' :
+                /Macintosh|Mac OS X/i.test(rawUa) ? 'macOS' :
+                /Linux/i.test(rawUa) ? 'Linux' : '';
+            const name = isMe ? '这台设备' : ([browser, os].filter(Boolean).join(' · ') || '其他设备');
+            const ua = this.escapeHtml(rawUa || '未提供');
+            const ip = this.escapeHtml(String(client.ip || '未提供'));
+            const kickBtn = !isMe ? `<button type="button" class="btn-link kick-client" data-client="${idAttr}">断开</button>` : '';
+
+            return `<div class="client-item" data-client="${idAttr}" data-joined="${joinedTs}"><div class="client-summary"><span class="client-name">${this.escapeHtml(name)}</span><span class="ago">已在线 ${rel}</span>${kickBtn}</div><div class="client-ip">IP 地址：<span class="ip">${ip}</span></div><details class="client-details"><summary>设备详情</summary><dl><dt>设备标识</dt><dd class="cid">${this.escapeHtml(idFull || '未提供')}</dd><dt>浏览器信息</dt><dd class="u">${ua}</dd></dl></details></div>`;
+
+        })
+
+        .join('');
+
+
+
+    box.innerHTML = html;
+
+    this.attachClientActions();
+
+    // Start local ticker to update online durations without extra network calls
+    this.startClientsTickerTimer();
+};
+
+
+
+SecureTransferApp.prototype.attachClientActions = function() {
+
+    const buttons = document.querySelectorAll('.kick-client');
+
+    buttons.forEach(btn => {
+
+        btn.addEventListener('click', () => {
+
+            const target = btn.getAttribute('data-client');
+
+            if (!target) return;
+
+            if (target === this.clientId) {
+
+                this.showNotification('无法断开当前设备', 'info');
+
+                return;
+
+            }
+
+            this.kickClient(target);
+
+        });
+
+    });
+
+};
+
+
+
+SecureTransferApp.prototype.kickClient = async function(targetId) {
+
+    if (!this.currentRoom || !targetId) return;
+
+    try {
+
+        const res = await fetch(this.getApiUrl('client-manage.php'), {
+
+            method: 'POST',
+
+            headers: { 'Content-Type': 'application/json' },
+
+            body: JSON.stringify({
+
+                room: this.currentRoom,
+
+                action: 'kick',
+
+                target_id: targetId,
+
+                client_id: this.clientId || ''
+
+            })
+
+        });
+
+        const result = await res.json();
+
+        if (!res.ok || !result.success) {
+
+            throw new Error(result.error || '操作失败');
+
+        }
+
+
+
+        if (result.data && Array.isArray(result.data.clients)) {
+
+            this.renderClients(result.data.clients);
+
+        } else {
+
+            this.loadClients();
+
+        }
+
+        this.showNotification('已断开指定设备', 'success');
+
+    } catch (error) {
+
+        console.error('断开设备失败:', error);
+
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.updateURL = function() {
+
+    if (!this.currentRoom) return;
+
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', this.currentRoom);
+    window.history.replaceState({}, '', url);
+
+};
+
+
+// Update or create a persistent badge showing the current room in the header
+SecureTransferApp.prototype.updateRoomBadge = function() {
+    try {
+        const headerActions = document.querySelector('.header .header-content .header-actions');
+        if (!headerActions) return;
+        const roomInfo = headerActions.querySelector('.room-info');
+        let badge = document.getElementById('currentRoomBadge');
+        if (!badge) {
+            const wrap = document.createElement('div');
+            wrap.className = 'room-badge';
+            const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            icon.setAttribute('class', 'icon');
+            icon.setAttribute('viewBox', '0 0 24 24');
+            icon.setAttribute('fill', 'currentColor');
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            path.setAttribute('d', 'M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M11,17H13V15H11V17M11,7H13V13H11V7Z');
+            icon.appendChild(path);
+            badge = document.createElement('span');
+            badge.id = 'currentRoomBadge';
+            wrap.appendChild(icon);
+            wrap.appendChild(badge);
+            // insert near the left of header actions
+            if (roomInfo && roomInfo.nextSibling) {
+                headerActions.insertBefore(wrap, roomInfo.nextSibling);
+            } else {
+                headerActions.appendChild(wrap);
+            }
+        }
+        badge.textContent = '';
+        badge.style.display = 'none';
+    } catch (_) {}
+};
+
+
+
+SecureTransferApp.prototype.copyRoomLink = function() {
+
+    if (!this.currentRoom) {
+
+        this.showNotification('当前没有房间', 'error');
+
+        return;
+
+    }
+
+    const link = `${window.location.origin}${window.location.pathname}?room=${this.currentRoom}`;
+
+    this.copyTextToClipboard(link);
+
+};
+
+
+
+SecureTransferApp.prototype.joinOrCreateRoom = async function() {
+    if (!this.guardRoomChange()) return;
+
+    const input = document.getElementById('roomIdInput');
+
+    const rawValue = (input && input.value || '').trim();
+
+
+
+    if (!rawValue) {
+
+        return this.createNewRoom();
+
+    }
+
+
+
+    try {
+
+        if (rawValue.includes('room=')) {
+
+            const url = new URL(rawValue.startsWith('http') ? rawValue : `${window.location.origin}/${rawValue}`);
+
+        }
+
+
+
+        const roomId = rawValue;
+
+        if (!/^\d{6}$/.test(roomId) &&
+
+            !/^[a-zA-Z0-9]{3,12}$/.test(roomId) &&
+
+            !/^[a-zA-Z]+-[a-f0-9]{6}$/.test(roomId) &&
+
+            !/^[a-f0-9]{16}$/.test(roomId)) {
+
+            this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
+
+            return;
+
+        }
+
+
+
+        this.stopPolling();
+
+        this.currentRoom = roomId;
+
+        this.lastMessageId = 0;
+
+        this.lastClearId = null;
+        
+        // 清空自己消息ID记录
+        if (this._ownMessageIds) {
+            this._ownMessageIds.clear();
+        }
+
+        if (this.voiceCache) {
+
+            this.voiceCache.clear();
+
+        }
+
+
+
+        this.clearLocalEncryption();
+
+        await window.encryption.initializeRoom(roomId);
+
+        await this.initializeClientSession();
+
+        this.updateURL();
+
+        this.updateRoomInfo();
+
+        this.clearHistoryDisplay();
+
+        await this.loadHistory(true);
+
+        this.startPolling();
+
+        this.startClientHeartbeat();
+
+        this.refreshClientsPeriodically();
+
+        this.loadClients();
+
+
+
+        this.showNotification(`已进入房间 ${roomId}`, 'success');
+
+    } catch (error) {
+
+        console.error('加入房间失败:', error);
+
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+    }
+
+};
+
+
+
+SecureTransferApp.prototype.createNewRoom = async function() {
+    if (!this.guardRoomChange()) return;
+
+    try {
+
+        this.stopPolling();
+
+
+
+        const roomId = Math.floor(100000 + Math.random() * 900000).toString();
+
+        this.currentRoom = roomId;
+
+        this.lastMessageId = 0;
+        
+        // 清空自己消息ID记录
+        if (this._ownMessageIds) {
+            this._ownMessageIds.clear();
+        }
+
+        this.lastClearId = null;
+
+        if (this.voiceCache) {
+
+            this.voiceCache.clear();
+
+        }
+
+
+
+        this.clearLocalEncryption();
+
+        await window.encryption.initializeRoom(roomId);
+
+        await this.initializeClientSession();
+
+        this.updateURL();
+
+        this.updateRoomInfo();
+
+
+
+        this.clearHistoryDisplay();
+
+        await this.loadHistory(true);
+
+        this.startPolling();
+
+        this.startClientHeartbeat();
+
+        this.refreshClientsPeriodically();
+
+        this.loadClients();
+
+
+
+        this.showNotification(`已创建新房间 ${roomId}`, 'success');
+
+    } catch (error) {
+
+        console.error('创建房间失败:', error);
+
+        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
+
+    }
+
+};
+
+
+
+
+
+
+
+
+
+// Secondary actions menu to keep header clean
+SecureTransferApp.prototype.setupMoreMenu = function() {
+    try {
+        const headerActions = document.querySelector('.header .header-content .header-actions');
+        if (!headerActions || document.getElementById('moreMenuBtn')) return;
+        const btn = document.createElement('button');
+        btn.id = 'moreMenuBtn';
+        btn.className = 'btn-icon';
+        btn.title = '更多';
+        btn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12,8A2,2 0 1,1 10,6A2,2 0 0,1 12,8M12,14A2,2 0 1,1 10,12A2,2 0 0,1 12,14M12,20A2,2 0 1,1 10,18A2,2 0 0,1 12,20Z"/></svg>';
+        const menu = document.createElement('div');
+        menu.className = 'more-menu';
+        menu.style.display = 'none';
+        menu.innerHTML = [
+            '<button type="button" class="more-item" data-action="refresh">刷新</button>',
+            '<button type="button" class="more-item" data-action="theme">切换主题</button>',
+            '<button type="button" class="more-item" data-action="clear">清空房间</button>'
+        ].join('');
+        const wrapper = document.createElement('div');
+        wrapper.className = 'more-menu-wrap';
+        wrapper.appendChild(btn);
+        wrapper.appendChild(menu);
+        headerActions.appendChild(wrapper);
+        const toggleMenu = (show) => { menu.style.display = show ? 'block' : 'none'; };
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleMenu(menu.style.display !== 'block');
+        });
+        document.addEventListener('click', () => toggleMenu(false));
+        menu.addEventListener('click', (e) => {
+            const t = e.target.closest('.more-item');
+            if (!t) return;
+            const act = t.dataset.action;
+            toggleMenu(false);
+            if (act === 'refresh') this.loadHistory(true);
+            if (act === 'theme') this.toggleTheme();
+            if (act === 'clear') this.clearRoom();
+        });
+    } catch (_) {}
+};
+
+// Optimistic append to history to avoid perceived delays
+SecureTransferApp.prototype.addLocalMessage = function(id, text, timestampSec) {
+    try {
+        const historyList = document.getElementById('historyList');
+        if (!historyList) return;
+        if (document.querySelector(`[data-id="${id}"]`)) return;
+        const container = document.createElement('div');
+        container.className = 'history-item message own';
+        container.setAttribute('data-id', id);
+        const timeStr = this.formatTime(typeof timestampSec === 'number' ? timestampSec : Math.floor(Date.now()/1000));
+        const safeHtml = this.linkifyText(text || '');
+        const encryptedNow = !!(this.currentEncryption && this.currentEncryption.enabled);
+        container.innerHTML = `
+            <div class="message-bubble">
+                <div class="bubble-content message-content">${safeHtml}</div>
+            </div>
+            <div class="message-meta">
+                <span class="message-time">${timeStr}</span>
+                <span class="message-encryption ${encryptedNow ? 'encrypted' : ''}">
+                    <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="${encryptedNow ? 'M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z' : 'M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z'}"/>
+                    </svg>
+                    ${encryptedNow ? '已加密' : '未加密'}
+                </span>
+            </div>
+        `;
+        this.copyMessageButton(container, text);
+        historyList.appendChild(container);
+        this.scrollToBottom();
+    } catch (_) {}
+};
+// Copy text to clipboard with fallback
+SecureTransferApp.prototype.copyToClipboard = async function(text) {
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (_) {}
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+    } catch (_) {
+        return false;
+    }
+};
+// Floating toast for new incoming messages when not at bottom
+SecureTransferApp.prototype.ensureNewMsgToast = function() {
+    if (this._newMsgToast) return;
+    const el = document.createElement('div');
+    el.className = 'new-msg-toast';
+    el.style.display = 'none';
+    el.innerHTML = '<span class="dot"></span><span class="text">有新消息</span>';
+    el.addEventListener('click', () => {
+        try { this.scrollToBottom(); } catch (_) {}
+        this.hideNewMsgToast();
+    });
+    document.body.appendChild(el);
+    this._newMsgToast = el;
+};
+SecureTransferApp.prototype.showNewMsgToast = function(count) {
+    try {
+        this.ensureNewMsgToast();
+        const el = this._newMsgToast; if (!el) return;
+        const text = el.querySelector('.text');
+        if (text) text.textContent = (count && count > 1) ? (String(count) + " 条新消息") : "有新消息";
+    } catch (_) {}
+};
+SecureTransferApp.prototype.hideNewMsgToast = function() {
+    try { if (this._newMsgToast) this._newMsgToast.style.display = 'none'; } catch (_) {}
+};
+
+// Ensure helpers exist regardless of class method state
+SecureTransferApp.prototype.isNearBottom = function(el) {
+    if (!el) return true;
+    return (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 40);
+};
+
+SecureTransferApp.prototype.scrollToBottom = function() {
+    try {
+        const el = document.getElementById('historyList');
+        if (!el) return;
+        el.scrollTop = el.scrollHeight;
+    } catch (_) {}
+};
+
+// Override toast message setter to safe ASCII
+SecureTransferApp.prototype.showNewMsgToast = function(count) {
+    try {
+        this.ensureNewMsgToast();
+        const el = this._newMsgToast; if (!el) return;
+        const text = el.querySelector('.text');
+        if (text) text.textContent = (count && count > 1) ? (String(count) + ' new messages') : 'New message';
+        el.style.display = 'flex';
+    } catch (_) {}
+};
+
+
+
+
+
+
+
+// 客户端定时器管理
+SecureTransferApp.prototype.startClientsTickerTimer = function() {
+    // 清除现有定时器
+    if (this.clientsTickerTimer) {
+        clearInterval(this.clientsTickerTimer);
+        this.clientsTickerTimer = null;
+    }
+    
+    // 创建新的定时器
+    this.clientsTickerTimer = setInterval(() => {
+        try {
+            const nowSec = Math.floor(Date.now() / 1000) + (this.serverTimeDeltaSec || 0);
+            document.querySelectorAll('#clientsList .client-item').forEach(el => {
+                const joined = Number(el.getAttribute('data-joined') || 0);
+                if (!joined) return;
+                
+                let diff = Math.max(0, nowSec - joined);
+                
+                // 防止时间跳跃
+                if (diff > 86400) { // 超过24小时，可能是时间同步问题
+                    return; // 跳过这个更新
+                }
+                
+                const rel = diff < 60 ? `${diff}s` : 
+                           diff < 3600 ? `${Math.floor(diff / 60)}m` : 
+                           `${Math.floor(diff / 3600)}h${Math.floor((diff % 3600) / 60)}m`;
+                
+                const ago = el.querySelector('.ago');
+                if (ago) { 
+                    ago.textContent = `已在线 ${rel}`; 
+                }
+            });
+        } catch (err) {
+            console.warn('客户端时长更新失败:', err);
+        }
+    }, 15000); // 每15秒更新一次
+};
+
+// 停止客户端定时器
+SecureTransferApp.prototype.stopClientsTickerTimer = function() {
+    if (this.clientsTickerTimer) {
+        clearInterval(this.clientsTickerTimer);
+        this.clientsTickerTimer = null;
+    }
+};
+
+// 跟随系统外观开关
+SecureTransferApp.prototype.toggleFollowSystem = function() {
+    try {
+        const saved = localStorage.getItem('theme') || 'auto';
+        if (saved === 'auto') {
+            // 关闭自动：锁定当前实际外观
+            const eff = document.documentElement.getAttribute('data-theme') || 'light';
+            this.applyTheme(eff === 'dark' ? 'dark' : 'light');
+            const btn = document.getElementById('systemThemeBtn');
+            if (btn) btn.textContent = '跟随系统外观：未启用';
+        } else {
+            // 开启自动：跟随系统
+            this.applyTheme('auto');
+            const btn = document.getElementById('systemThemeBtn');
+            if (btn) btn.textContent = '跟随系统外观：已启用';
+        }
+    } catch (err) {
+        console.warn('切换系统主题失败:', err);
+    }
+};

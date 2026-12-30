@@ -195,6 +195,8 @@ class SecureTransferApp {
         this.initializeTheme();
 
         this.bindEvents();
+        await this.restoreTransfers();
+        window.addEventListener('pagehide', () => this.releaseMedia());
 
         try {
             if (this.currentRoom) {
@@ -763,25 +765,9 @@ class SecureTransferApp {
 
     toggleTheme() {
 
-        const currentTheme = localStorage.getItem('theme') || 'auto';
-
-        let nextTheme;
-
-
-
-        switch (currentTheme) {
-
-            case 'light': nextTheme = 'dark'; break;
-
-            case 'dark': nextTheme = 'auto'; break;
-
-            default: nextTheme = 'light'; break;
-
-        }
-
-
-
-        this.applyTheme(nextTheme);
+        const effectiveTheme = document.documentElement.getAttribute('data-theme');
+        // Toggle what is visible; following the system is a separate control.
+        this.applyTheme(effectiveTheme === 'dark' ? 'light' : 'dark');
 
     }
 
@@ -800,11 +786,33 @@ class SecureTransferApp {
 
         const _msgInput = document.getElementById('messageInput');
         if (_msgInput) {
+            let composing = false;
+            let compositionEndedAt = -Infinity;
+            let nativeImeKeyStamp = -Infinity;
+            _msgInput.addEventListener('compositionstart', () => { composing = true; });
+            _msgInput.addEventListener('compositionend', e => { composing = false; compositionEndedAt = e.timeStamp; });
+            _msgInput.addEventListener('blur', () => { composing = false; compositionEndedAt = nativeImeKeyStamp = -Infinity; });
             _msgInput.addEventListener('keydown', (e) => {
+                // Some IMEs report Enter before compositionend; older engines use 229.
+                if (e.keyCode === 229 || e.which === 229) {
+                    if (e.isTrusted) nativeImeKeyStamp = e.timeStamp;
+                    return;
+                }
+                if (composing || e.isComposing) return;
                 if (e.key === 'Enter' && !e.shiftKey) {
+                    // Android can emit confirmation Enter after compositionend and
+                    // native 229, with slightly different event timestamps. Match only
+                    // that trusted native burst; ordinary desktop Enter stays immediate.
+                    const nativeConfirmation = e.isTrusted && e.timeStamp >= nativeImeKeyStamp &&
+                        e.timeStamp - nativeImeKeyStamp <= 16 && e.timeStamp - compositionEndedAt <= 50;
+                    if (e.timeStamp < compositionEndedAt || nativeConfirmation) {
+                        nativeImeKeyStamp = -Infinity;
+                        return;
+                    }
                     e.preventDefault();
                     this.sendMessage();
                 }
+                nativeImeKeyStamp = -Infinity;
             });
         }
 
@@ -826,7 +834,7 @@ class SecureTransferApp {
         const _fileInput = document.getElementById('fileInput');
         if (_uploadArea) {
             _uploadArea.addEventListener('click', () => {
-                if (!this.isUploading && _fileInput) {
+                if (_fileInput) {
                     _fileInput.click();
                 }
             });
@@ -859,7 +867,7 @@ class SecureTransferApp {
                 e.preventDefault();
                 e.stopPropagation();
                 e.currentTarget.classList.remove('dragover');
-                if (!this.isUploading && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                     this.handleFileSelect({ target: { files: e.dataTransfer.files } });
                 }
             });
@@ -893,7 +901,7 @@ class SecureTransferApp {
                     if (!itemEl) return;
                     const textEl = itemEl.querySelector('.message-content');
                     if (!textEl) return;
-                    const text = (textEl.innerText || '').trim();
+                    const text = itemEl._rawMessage;
                     if (!text) return;
                     const ok = await this.copyToClipboard(text);
                     this.showNotification(ok ? '已复制' : '复制失败', ok ? 'success' : 'error');
@@ -1083,333 +1091,383 @@ class SecureTransferApp {
 
     // 发送消息
 
+    messageStatus(text, retry = false) {
+        let status=document.getElementById('messageSendStatus');
+        if(!status) {status=document.createElement('div');status.id='messageSendStatus';status.setAttribute('role','status');(document.querySelector('.composer-bar') || document.body).append(status);}
+        status.textContent=text;
+        if(retry) {const button=document.createElement('button');button.type='button';button.textContent='重试';button.addEventListener('click',()=>this.sendMessage());status.append(button);}
+    }
+
     async sendMessage() {
-        const messageInput = document.getElementById("messageInput");
-        if (!messageInput) return;
-        const message = (messageInput.value || "").trim();
-        if (!message) return;
-        if (!this.currentRoom) {
-            this.showNotification("请先加入或创建房间", "error");
-            return;
-        }
+        const input=document.getElementById('messageInput');
+        if(!input || this._clearSyncPending || this.messageSending || this.messageUncertain) return;
+        const draft=input.value; const message=draft.trim();const room=this.currentRoom;
+        if(!message || !room) return;
+        this.messageSending=true;this.messageStatus('发送中…');
         try {
-            const encryptedMessage = await window.encryption.encryptMessage(message);
-            const response = await fetch(this.getApiUrl("send-message.php"), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ room: this.currentRoom, message: encryptedMessage })
-            });
-            const result = await response.json();
-            if (result.success) {
-                messageInput.value = "";
-                messageInput.focus();
-                this._justSent = true;
-                
-                // 记录自己发送的消息ID
-                const messageId = result.data && result.data.id ? result.data.id : ("local-" + Date.now());
-                if (!this._ownMessageIds) {
-                    this._ownMessageIds = new Set();
+            const encryptedMessage=await window.encryption.encryptMessage(message);
+            if(room!==this.currentRoom) return;
+            let result;
+            try {
+                const response=await fetch(this.getApiUrl('send-message.php'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room,message:encryptedMessage})});
+                result=await response.json();
+            } catch(error) {
+                // There is no idempotency key on the legacy message endpoint: never blindly re-POST.
+                this.messageUncertain={room,message:encryptedMessage};
+                if(room===this.currentRoom) {
+                    this.messageStatus('发送结果不确定，草稿已保留。请核对记录，勿重复发送。');
+                    const status=document.getElementById('messageSendStatus');
+                    const verify=document.createElement('button');verify.type='button';verify.textContent='刷新记录核对';verify.onclick=()=>this.loadHistory(true);
+                    const discard=document.createElement('button');discard.type='button';discard.textContent='结束本次发送';discard.onclick=()=>{if(confirm('结束本次发送状态，不会再次发送。草稿保留，请核对历史后再操作。')){this.messageUncertain=null;this.messageStatus('已结束本次发送；请核对历史，草稿仍保留。');}};
+                    status.append(verify,discard);
                 }
-                this._ownMessageIds.add(messageId);
-                console.log('Added message ID to _ownMessageIds:', messageId);
-                console.log('Current _ownMessageIds:', Array.from(this._ownMessageIds));
-                
-                try { this.addLocalMessage(messageId, message, Math.floor(Date.now()/1000)); } catch (_) {}
-                this.loadHistory(true);
-            } else {
-                const msg = (result && (result.error || result.message)) ? (result.error || result.message) : "发送失败";
-                this.showNotification(msg, "error");
+                return;
             }
-        } catch (error) {
-            console.error("发送消息失败:", error);
-            this.showNotification("发送失败: " + (error && error.message ? error.message : String(error)), "error");
+            if(room!==this.currentRoom) return;
+            if(!result.success) {this.messageStatus('发送失败：'+(result.error || '请重试'),true);return;}
+            if(input.value===draft) input.value='';
+            this.messageStatus('已发送（不代表对方已阅读）');this._justSent=true;
+            const id=result.data && result.data.id;
+            if(id) {if(!this._ownMessageIds)this._ownMessageIds=new Set();this._ownMessageIds.add(id);this.addLocalMessage(id,message,Math.floor(Date.now()/1000));}
+            this.loadHistory(true);
+        } catch(error) {if(room===this.currentRoom)this.messageStatus('发送失败：'+error.message,true);}
+        finally {this.messageSending=false;}
+    }
+
+    copyMessageButton(container, text) {
+        container._rawMessage=text;
+        const button=document.createElement('button');button.type='button';button.className='copy-message-btn';button.textContent='复制文字';
+        button.addEventListener('click',async()=>{const ok=await this.copyToClipboard(text);this.showNotification(ok?'文字已复制':'复制失败',ok?'success':'error');});
+        (container.querySelector('.message-meta') || container).append(button);
+    }
+
+    guardRoomChange() {
+        if(this._clearSyncPending || this.messageSending || this.messageUncertain || this.isUploading || this.queueRunning || this.voiceRecorder && this.voiceRecorder.state==='recording') {
+            this.showNotification('请先处理发送中的文字、录音或暂停文件传输，再切换房间', 'warning');return false;
+        }
+        if((this.transfers||[]).some(t=>t.state==='waiting')) {this.showNotification('请先暂停或取消等待中的文件，再切换房间','warning');return false;}
+        this.releaseMedia();this.messageStatus('');return true;
+    }
+
+    releaseMedia() {
+        this._previewVersion=(this._previewVersion||0)+1;
+        if(this.previewController)this.previewController.abort();
+        if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
+        document.querySelectorAll('audio[data-object-url]').forEach(audio=>{audio.pause();URL.revokeObjectURL(audio.dataset.objectUrl);audio.removeAttribute('data-object-url');audio.removeAttribute('src');});
+        if(this.downloadUrls) {for(const url of this.downloadUrls)URL.revokeObjectURL(url);this.downloadUrls.clear();}
+    }
+
+    decorateFile(container, fileInfo, room) {
+        container._fileInfo=fileInfo;container._fileRoom=room;
+        const detail=document.createElement('span');detail.className='file-type';detail.textContent=(fileInfo.type || fileInfo.mime || '文件')+' · '+this.formatFileSize(fileInfo.size || 0);
+        (container.querySelector('.file-bubble-info')||container).append(detail);
+        const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='file-select-checkbox';checkbox.setAttribute('aria-label','选择 '+(fileInfo.name||'文件'));
+        checkbox.addEventListener('change',()=>this.updateBatchDownload());container.prepend(checkbox);
+        if(fileInfo.voice) {
+            const button=document.createElement('button');button.type='button';button.className='download-btn';button.textContent='下载语音';button.addEventListener('click',()=>this.downloadFile(fileInfo.filename,fileInfo.name,!!fileInfo.encrypted,room));
+            container.append(button);
+        }
+        if(/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(fileInfo.type || fileInfo.mime || '')) {
+            const preview=document.createElement('button');preview.type='button';preview.className='preview-image';preview.textContent='预览图片';preview.addEventListener('click',()=>this.previewImage(fileInfo,room));
+            (container.querySelector('.bubble-actions')||container).append(preview);
         }
     }
 
+    updateBatchDownload() {
+        let bar=document.querySelector('.batch-download-bar');
+        if(!bar) {bar=document.createElement('div');bar.className='batch-download-bar';const anchor=document.querySelector('.history-stage');if(anchor)anchor.before(bar);else document.body.append(bar);}
+        const selected=[...document.querySelectorAll('.file-select-checkbox:checked')];bar.hidden=selected.length===0;bar.textContent='已选择 '+selected.length+' 项；浏览器可能询问多文件下载权限。';
+        const button=document.createElement('button');button.type='button';button.textContent='逐个下载';button.addEventListener('click',async()=>{
+            button.disabled=true;for(const box of selected) {const row=box.closest('.history-item');if(!row || row._fileRoom!==this.currentRoom)break;const info=row._fileInfo;await this.downloadFile(info.filename,info.name,!!info.encrypted,row._fileRoom);}
+            button.disabled=false;
+        });bar.append(button);
+    }
+
+    async fetchFileBlob(fileInfo, room, signal) {
+        if(room!==this.currentRoom)throw new Error('房间已切换');
+        const response=await fetch(this.getApiUrl('download.php')+'?room='+encodeURIComponent(room)+'&file='+encodeURIComponent(fileInfo.filename),{cache:'no-store',signal});
+        if(!response.ok)throw new Error('取回失败 HTTP '+response.status);
+        const blob=await response.blob();
+        if(room!==this.currentRoom)throw new Error('房间已切换');
+        if(fileInfo.encrypted && window.encryption.isSupported && window.encryption.roomKey) {
+            const result=await window.encryption.decryptFile(new Blob([blob],{type:'application/octet-stream'}),fileInfo.name);
+            if(!result)throw new Error('解密失败');return result;
+        }
+        return blob;
+    }
+
+    async previewImage(fileInfo, room) {
+        this.releaseMedia();const version=this._previewVersion;
+        this.showModal('图片预览','<p role="status">正在加载图片…</p>');
+        const controller=new AbortController();this.previewController=controller;
+        try {
+            const blob=await this.fetchFileBlob(fileInfo,room,controller.signal);
+            if(version!==this._previewVersion || room!==this.currentRoom)return;
+            const imageType=/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(blob.type) ? blob.type : (fileInfo.type || fileInfo.mime || '');
+            if(!/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(imageType))throw new Error('不支持预览此类型');
+            this.previewUrl=URL.createObjectURL(new Blob([blob],{type:imageType}));
+            const image=document.createElement('img');image.className='preview-image';image.alt=fileInfo.name || '图片';image.src=this.previewUrl;image.style.maxWidth='100%';image.style.maxHeight='65vh';
+            image.onerror=()=>{if(version===this._previewVersion)this.previewFailure(fileInfo,room,'图片无法显示');};
+            document.getElementById('modalBody').replaceChildren(image);
+        } catch(error) {if(error.name!=='AbortError'&&version===this._previewVersion)this.previewFailure(fileInfo,room,error.message);}
+    }
+
+    previewFailure(info, room, text) {
+        if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
+        const body=document.getElementById('modalBody');body.textContent='预览失败：'+text;
+        const retry=document.createElement('button');retry.type='button';retry.textContent='重试预览';retry.onclick=()=>this.previewImage(info,room);
+        const download=document.createElement('button');download.type='button';download.textContent='下载文件';download.onclick=()=>this.downloadFile(info.filename,info.name,!!info.encrypted,room);body.append(retry,download);
+    }
     // 文件选择处理
     async handleFileSelect(event) {
-        const files = event.target.files;
-        if (!files || files.length === 0) return;
-        if (!this.currentRoom) {
-            this.showNotification('请先加入一个房间', 'error');
-            return;
+        if (this._clearSyncPending) return;
+        if (!this.currentRoom) return this.showNotification('请先加入一个房间', 'error');
+        const files = Array.from(event.target.files || []);
+        this.ensureTransferUI();
+        for (const file of files) {
+            if (file.size > 500 * 1024 * 1024) { this.showNotification(file.name + ' 超过 500MB 限制', 'error'); continue; }
+            this.transfers.push({ id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2), file, name: file.name, room: this.currentRoom, clientId: this.clientId, state: 'waiting', offset: 0, options: {} });
         }
-        if (this.isUploading) {
-            this.showNotification('请等待当前上传完成', 'warning');
-            return;
-        }
-        const file = files[0];
-        const maxSize = 500 * 1024 * 1024; // 500MB
-        if (file.size > maxSize) {
-            this.showNotification('文件超过 500MB 限制', 'error');
-            return;
-        }
+        if (event.target.type === 'file') event.target.value = '';
+        this.renderTransfers();
+        return this.pumpTransfers();
+    }
+
+    ensureTransferUI() {
+        if (!this.transfers) this.transfers = [];
+        if (document.getElementById('transferQueue')) return;
+        const queue = document.createElement('section');
+        queue.id = 'transferQueue'; queue.setAttribute('aria-label', '文件传输队列');
+        const anchor = document.querySelector('.history-stage, .composer-bar');
+        if (anchor) anchor.before(queue); else document.body.append(queue);
+        queue.addEventListener('click', e => {
+            const button = e.target.closest('button[data-action]');
+            if (button) this.transferAction(button.dataset.id, button.dataset.action);
+        });
+    }
+
+    renderTransfers() {
+        this.ensureTransferUI();
+        const queue = document.getElementById('transferQueue');
+        const labels = {waiting:'等待', preparing:'准备', uploading:'上传中', uploaded:'已上传', failed:'失败', paused:'暂停', cancelled:'取消', restored:'需继续'};
+        queue.hidden = !this.transfers.length;
+        queue.innerHTML = this.transfers.map(t => {
+            const actions = ['waiting','preparing','uploading'].includes(t.state) ? ['pause','cancel'] : t.state === 'failed' ? ['retry','remove'] : ['paused','restored'].includes(t.state) ? ['resume','cancel','remove'] : ['remove'];
+            if (t.restartRequired && ['failed','paused','restored'].includes(t.state)) actions.splice(0, actions.length, 'restart', 'remove');
+            const names = {pause:'暂停',cancel:'取消',resume:'继续',retry:'重试',restart:'重新上传',remove:'移除'};
+            return `<div class="transfer-item" data-transfer-id="${this.escapeHtml(t.id)}"><span class="transfer-name">${this.escapeHtml(t.name)}</span><span class="transfer-state" role="status">${labels[t.state]}${t.payload ? ' · ' + Math.floor((t.offset || 0) / Math.max(1,t.payload.size) * 100) + '%' : ''}${t.error ? ' · ' + this.escapeHtml(t.error) : ''}${t.room !== this.currentRoom ? ' · 房间 ' + this.escapeHtml(t.room) : ''}${t.restartRequired ? ' · 原上传任务已失效或取消；可使用已准备文件重新上传（从头开始）' : ''}${!t.payload && !['uploaded','cancelled'].includes(t.state) ? ' · 未保存，刷新后需重新选择文件' : ''}${t.payload && !t.persisted && !['uploaded','cancelled'].includes(t.state) ? ' · 仅本页可恢复' : ''}</span><div class="transfer-actions">${actions.map(a => `<button type="button" data-action="${a}" data-id="${this.escapeHtml(t.id)}">${names[a]}</button>`).join('')}</div></div>`;
+        }).join('');
+    }
+
+    async pumpTransfers() {
+        if (this._clearSyncPending) return;
+        if (this.queueRunning) return;
+        this.queueRunning = true;
         try {
-            await this.uploadFile(file);
-        } catch (error) {
-            console.error('File upload failed:', error);
-            this.showNotification('上传失败：' + (error && error.message ? error.message : String(error)), 'error');
-        } finally {
-            try { if (event && event.target && event.target.type === 'file') { event.target.value = ''; } } catch (_) {}
+            let task;
+            while ((task = this.transfers.find(t => t.state === 'waiting' && t.room === this.currentRoom))) {
+                this.activeTransfer = task; this.isUploading = true; task.state = 'preparing'; this.renderTransfers();
+                try {
+                    const result = await this.uploadFile(task.file, { ...task.options, task });
+                    if (!['paused','cancelled'].includes(task.state)) {
+                        task.state = 'uploaded'; task.result = result; task.offset = task.payload ? task.payload.size : task.file.size;
+                        await this.saveTransfer(task, true); task.file = null; task.payload = null;
+                    }
+                } catch (error) {
+                    if (!['paused','cancelled'].includes(task.state)) { task.state = 'failed'; task.error = error.message || '网络错误'; }
+                    await this.saveTransfer(task);
+                } finally { if(task.finish) {task.finish(task.result || {success:false,error:task.error || '传输已暂停或取消'});task.finish=null;} this.activeTransfer = null; this.currentUpload = null; this.isUploading = false; this.renderTransfers(); }
+            }
+        } finally { this.queueRunning = false; }
+    }
+
+    async transferAction(id, action) {
+        const task = (this.transfers || []).find(t => t.id === id); if (!task) return;
+        if (['resume','retry','restart'].includes(action)) {
+            if (this._clearSyncPending) return;
+            if (task.room !== this.currentRoom) return this.showNotification('请先进入任务所属房间 ' + task.room, 'warning');
+            if (this.activeTransfer === task) return;
+            if (task.restartRequired) {
+                if (action !== 'restart' || !task.payload || !['failed','paused','restored'].includes(task.state)) return;
+                // Explicit user restart only: keep prepared bytes and metadata, not the stale server task.
+                task.uploadId = null; task.offset = 0; task.restartRequired = false;
+            } else if (action === 'restart') return;
+            task.state = 'waiting'; task.error = ''; await this.saveTransfer(task); this.renderTransfers(); this.pumpTransfers(); return;
+        }
+        if (action === 'pause' || action === 'cancel' || action === 'remove') {
+            task.state = action === 'pause' ? 'paused' : 'cancelled';
+            if (action === 'pause' && task.payload && task.payload.size <= 4*1024*1024) task.error = '小文件接口不支持断点，继续时会重新上传；请先核对历史';
+            if (task.controller) task.controller.abort();
+            if (task.xhr) task.xhr.abort();
+            if (action !== 'pause' && task.uploadId) this.resumableRequest(task, 'cancel').catch(() => {});
+            await this.saveTransfer(task, action !== 'pause');
+            if (action !== 'pause') { task.file = null; task.payload = null; }
+            if (action === 'remove') this.transfers = this.transfers.filter(t => t !== task);
+            this.renderTransfers();
+        }
+    }
+
+    async transferDatabase() {
+        if (!window.indexedDB) throw new Error('本地存储不可用');
+        if (!this._transferDB) this._transferDB = new Promise((resolve,reject) => {
+            const request = indexedDB.open('cipheroom-transfer-v1', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('tasks', {keyPath:'id'});
+            request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+        });
+        return this._transferDB;
+    }
+
+    async saveTransfer(task, remove = false) {
+        if (['cancelled','uploaded'].includes(task.state)) remove = true;
+        if (!task.payload && !remove) return;
+        try {
+            const db = await this.transferDatabase();
+            await new Promise((resolve,reject) => {
+                const tx = db.transaction('tasks','readwrite'); const store = tx.objectStore('tasks');
+                if (remove) store.delete(task.id);
+                else store.put({id:task.id,name:task.name,room:task.room,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.options,smallUncertain:task.smallUncertain,restartRequired:!!task.restartRequired});
+                tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+            }); task.persisted = !remove;
+        } catch (_) { task.persisted = false; }
+    }
+
+    async restoreTransfers() {
+        this.ensureTransferUI();
+        try {
+            const db = await this.transferDatabase();
+            const rows = await new Promise((resolve,reject) => { const r=db.transaction('tasks').objectStore('tasks').getAll(); r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
+            for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) this.transfers.push({...row,state:'restored',persisted:true});
+        } catch (_) {}
+        this.renderTransfers();
+    }
+
+    checkTransfer(task) {
+        if (task.room !== this.currentRoom) { task.state = 'paused'; throw new Error('房间已切换'); }
+        if (['paused','cancelled'].includes(task.state)) throw new Error('传输已停止');
+    }
+
+    async resumableRequest(task, action, extra = {}, blob) {
+        const body = new FormData();
+        for (const [key,value] of Object.entries({action,room:task.room,client_id:task.clientId || this.clientId || '',...(task.uploadId ? {upload_id:task.uploadId} : {}),...extra})) body.append(key,value);
+        if (blob) body.append('file',blob,'chunk');
+        const controller = new AbortController(); task.controller = controller;
+        try {
+            const response = await fetch(this.getApiUrl('resumable-upload.php'), {method:'POST',body,signal:controller.signal});
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+                // A missing/cancelled server task cannot be resumed. Never restart it automatically.
+                if ([404,410].includes(response.status) && ['status','chunk','complete'].includes(action) &&
+                    this.transfers.includes(task) && task.room === this.currentRoom && !['paused','cancelled'].includes(task.state)) {
+                    task.restartRequired = true;
+                }
+                throw new Error(result.error || '续传请求失败 HTTP ' + response.status);
+            }
+            return result.data;
+        } finally { if (task.controller === controller) task.controller = null; }
+    }
+
+    async transmitPayload(task) {
+        this.checkTransfer(task); task.state = 'uploading'; this.renderTransfers();
+        if (task.payload.size <= 4 * 1024 * 1024) {
+            if (task.smallUncertain && !confirm('上次上传结果不确定，重试可能产生重复文件。确认重试？')) { task.state='paused'; throw new Error('等待确认'); }
+            task.smallUncertain=true;
+            await this.saveTransfer(task);
+            this.checkTransfer(task);
+            const form = new FormData(); for (const [key,value] of Object.entries(task.fields)) form.append(key,value);
+            form.append('room',task.room); form.append('file',task.payload,task.payload.name || task.name);
+            const data = await new Promise((resolve,reject) => {
+                const xhr = new XMLHttpRequest(); task.xhr = xhr; this.currentUpload = xhr;
+                xhr.upload.onprogress = e => { if(e.lengthComputable && task.payload && task.state==='uploading') {task.offset=Math.min(task.payload.size,task.payload.size*e.loaded/e.total);this.renderTransfers();} };
+                xhr.onload = () => { task.xhr=null;try { const r=JSON.parse(xhr.responseText);if(xhr.status>=200&&xhr.status<300&&r.success) {task.smallUncertain=false;resolve(r.data);} else {task.smallUncertain=false;reject(new Error(r.error||'上传失败'));} } catch (_) {task.smallUncertain=true;reject(new Error('上传响应不确定'));} };
+                xhr.onerror = () => {task.smallUncertain=true;reject(new Error('网络中断；上传结果不确定'));};
+                xhr.onabort = () => {task.smallUncertain=true;reject(new Error('传输已停止；服务器可能已收到文件'));};
+                xhr.open('POST',this.getApiUrl('upload.php'));xhr.send(form);
+            }); return {success:true,data};
+        }
+        let state;
+        if (task.uploadId) state = await this.resumableRequest(task,'status');
+        else {
+            state = await this.resumableRequest(task,'init',{...task.fields,size:task.payload.size,file_name:task.payload.name || task.name,file_type:task.payload.type || 'application/octet-stream'});
+            task.uploadId = state.upload_id; await this.saveTransfer(task);
+        }
+        this.checkTransfer(task);
+        if (state.complete) return {success:true,data:state.result};
+        task.offset = Number(state.offset) || 0;
+        while (task.offset < task.payload.size) {
+            this.checkTransfer(task);
+            const start=task.offset; const chunk=task.payload.slice(start,start+2*1024*1024);
+            const next=await this.resumableRequest(task,'chunk',{offset:start},chunk);
+            if (!(Number(next.offset)>start && Number(next.offset)<=task.payload.size)) throw new Error('服务器返回无效断点');
+            task.offset=Number(next.offset); await this.saveTransfer(task);this.renderTransfers();
+        }
+        this.checkTransfer(task);
+        try { const data = await this.resumableRequest(task,'complete'); return {success:true,data}; }
+        catch (error) {
+            if (task.restartRequired || ['paused','cancelled'].includes(task.state)) throw error;
+            const status = await this.resumableRequest(task,'status');
+            if (status.complete) return {success:true,data:status.result};
+            throw error;
         }
     }
 
     async uploadFile(file, options = {}) {
-
-        this.isUploading = true;
-
-        this.showUploadProgress(0);
-
-
-
-        try {
-
-            const formData = new FormData();
-
-            const voiceOptions = options || {};
-
-            const isVoice = voiceOptions.isVoice === true;
-
-
-
-            let encryptedFile = file;
-
-            let originalName = file.name;
-
-            let originalType = file.type;
-
-            let originalSize = file.size;
-
-
-
-            if (isVoice) {
-
-                formData.append('isVoice', 'true');
-
-                formData.append('voiceDuration', String(voiceOptions.duration || 0));
-
-                formData.append('voiceMime', voiceOptions.mime || file.type || 'audio/webm');
-
-            }
-
-
-
-            if (file.size <= window.encryption.maxEncryptSize && window.encryption.isSupported && window.encryption.roomKey) {
-
-                try {
-
-                    encryptedFile = await window.encryption.encryptFile(file);
-
-                    formData.append('encrypted', 'true');
-
-                    formData.append('originalName', originalName);
-
-                    formData.append('originalType', originalType);
-
-                    formData.append('originalSize', originalSize.toString());
-
-                } catch (encError) {
-
-                    console.warn('文件加密失败，使用非加密方式:', encError);
-
-                    formData.append('encrypted', 'false');
-
-                }
-
-            } else {
-
-                formData.append('encrypted', 'false');
-
-            }
-
-
-
-            if (encryptedFile && typeof encryptedFile === 'object' && 'encrypted' in encryptedFile) {
-
-                if (encryptedFile.encrypted) {
-
-                    encryptedFile = encryptedFile.data || file;
-
-                } else {
-
-                    try { formData.set('encrypted', 'false'); } catch (_) { /* ignore */ }
-
-                    encryptedFile = encryptedFile.data || file;
-
-                }
-
-            }
-
-
-
-            formData.append('file', encryptedFile);
-
-            formData.append('room', this.currentRoom);
-
-
-
-            const xhr = new XMLHttpRequest();
-
-            this.currentUpload = xhr;
-
-
-
-            return new Promise((resolve, reject) => {
-
-                xhr.upload.addEventListener('progress', (e) => {
-
-                    if (e.lengthComputable) {
-
-                        const percentComplete = (e.loaded / e.total) * 100;
-
-                        this.showUploadProgress(percentComplete);
-
-                    }
-
-                });
-
-
-
-                xhr.addEventListener('load', () => {
-
-                    this.isUploading = false;
-
-                    this.hideUploadProgress();
-
-                    this.currentUpload = null;
-
-
-
-                    try {
-                        const __status = xhr.status || 0;
-                        if (!(__status >= 200 && __status < 300)) {
-                            const __text = xhr.responseText || '';
-                            const __snippet = __text ? (' 响应: ' + __text.slice(0, 200)) : '';
-                            return reject(new Error(`上传失败：HTTP ${__status}.${__snippet}`));
-                        }
-
-                        const result = JSON.parse(xhr.responseText);
-
-                        if (result.success) {
-
-                            // 记录自己上传的文件ID
-                            if (result.data && result.data.id) {
-                                if (!this._ownMessageIds) {
-                                    this._ownMessageIds = new Set();
-                                }
-                                this._ownMessageIds.add(result.data.id);
-                                console.log('Added file ID to _ownMessageIds:', result.data.id, 'isVoice:', isVoice);
-                                console.log('Current _ownMessageIds:', Array.from(this._ownMessageIds));
-                            } else {
-                                console.warn('No file ID returned from server:', result);
-                            }
-
-                            if (isVoice) {
-
-                                this.showNotification('语音消息已发送', 'success');
-
-                            } else {
-
-                                this.showNotification('文件上传成功', 'success');
-
-                            }
-
-                            this.loadHistory(true);
-
-                            resolve(result);
-
-                        } else {
-
-                            reject(new Error(result.error || '上传失败'));
-
-                        }
-
-                    } catch (parseError) {
-
-                        reject(new Error('服务器响应格式错误'));
-
-                    }
-
-                });
-
-
-
-                xhr.addEventListener('error', () => {
-
-                    this.isUploading = false;
-
-                    this.hideUploadProgress();
-
-                    this.currentUpload = null;
-
-                    reject(new Error('网络错误'));
-
-                });
-
-
-
-                xhr.addEventListener('abort', () => {
-
-                    this.isUploading = false;
-
-                    this.hideUploadProgress();
-
-                    this.currentUpload = null;
-
-                    reject(new Error('上传已取消'));
-
-                });
-
-
-
-                xhr.open('POST', this.getApiUrl('upload.php'));
-
-                xhr.send(formData);
-
-            });
-
-
-
-        } catch (error) {
-
-            this.isUploading = false;
-
-            this.hideUploadProgress();
-
-            this.currentUpload = null;
-
-            throw error;
-
+        if (this._clearSyncPending) return {success:false,error:'清空后正在同步房间，请稍候'};
+        if (!options.task) {
+            this.ensureTransferUI();
+            const task={id:'task-'+Date.now()+'-'+Math.random().toString(36).slice(2),file,name:file.name,room:this.currentRoom,clientId:this.clientId,state:'waiting',offset:0,options};
+            const done=new Promise(resolve=>{task.finish=resolve;});
+            this.transfers.push(task);this.renderTransfers();this.pumpTransfers();
+            return done;
         }
-
+        const task=options.task;
+        if (!task.payload) {
+            const formData = new FormData();
+            const voiceOptions = options || {};
+            const isVoice = voiceOptions.isVoice === true;
+            let encryptedFile = file;
+            let originalName = file.name;
+            const originalType = String(file.type || '').split(';', 1)[0].trim().toLowerCase();
+            let originalSize = file.size;
+            if (isVoice) {
+                formData.append('isVoice', 'true');
+                formData.append('voiceDuration', String(voiceOptions.duration || 0));
+                formData.append('voiceMime', voiceOptions.mime || file.type || 'audio/webm');
+            }
+            if (file.size <= window.encryption.maxEncryptSize && window.encryption.isSupported && window.encryption.roomKey) {
+                try {
+                    encryptedFile = await window.encryption.encryptFile(file);
+                    formData.append('encrypted', 'true');
+                    formData.append('originalName', originalName);
+                    formData.append('originalType', originalType);
+                    formData.append('originalSize', originalSize.toString());
+                } catch (encError) {
+                    console.warn('文件加密失败，使用非加密方式:', encError);
+                    formData.append('encrypted', 'false');
+                }
+            } else { formData.append('encrypted', 'false'); }
+            if (encryptedFile && typeof encryptedFile === 'object' && 'encrypted' in encryptedFile) {
+                if (encryptedFile.encrypted) { encryptedFile = encryptedFile.data || file; }
+                else { formData.set('encrypted', 'false'); encryptedFile = encryptedFile.data || file; }
+            }
+            if (formData.get('encrypted') !== 'true' && encryptedFile instanceof Blob && encryptedFile.type !== originalType) {
+                encryptedFile = new File([encryptedFile], encryptedFile.name || originalName, {type:originalType,lastModified:encryptedFile.lastModified || file.lastModified});
+            }
+            task.payload = encryptedFile; task.fields = Object.fromEntries(formData.entries());
+            await this.saveTransfer(task);
+        }
+        this.checkTransfer(task);
+        const result = await this.transmitPayload(task);
+        if (task.room === this.currentRoom && !['paused','cancelled'].includes(task.state)) {
+            if (!this._ownMessageIds) this._ownMessageIds = new Set();
+            if (result.data && result.data.id) this._ownMessageIds.add(result.data.id);
+            this.loadHistory(true);
+        }
+        return result;
     }
-
-
-
-
-
-    // 取消上传
 
     cancelUpload() {
-
-        if (this.currentUpload) {
-
-            this.currentUpload.abort();
-
-            this.currentUpload = null;
-
-        }
-
-        this.isUploading = false;
-
-        this.hideUploadProgress();
-
-        this.showNotification('上传已取消', 'info');
-
+        if (this.activeTransfer) this.transferAction(this.activeTransfer.id,'cancel');
     }
-
-
-
     // 显示上传进度
 
     showUploadProgress(percent) {
@@ -1504,7 +1562,16 @@ class SecureTransferApp {
 
     // 加载历史记录
 
-    async loadHistory(force = false) {
+    loadHistory(force = false, clearSync = false) {
+        if (this._clearSyncPending && !clearSync) return Promise.resolve(0);
+        if (this._historyPromise) return this._historyPromise;
+        const pending = this._loadHistory(force);
+        this._historyPromise = pending;
+        pending.finally(() => { if (this._historyPromise === pending) this._historyPromise = null; });
+        return pending;
+    }
+
+    async _loadHistory(force = false) {
 
         if (!this.currentRoom) {
             return 0;
@@ -1512,6 +1579,8 @@ class SecureTransferApp {
 
 
 
+        const historyRoom = this.currentRoom;
+        const historyGeneration = this._historyGeneration || 0;
         const knownLast = typeof this.lastMessageId === 'number' ? this.lastMessageId : 0;
         const effectiveAfter = knownLast;
         if (this._historyLoading) return 0;
@@ -1547,10 +1616,20 @@ class SecureTransferApp {
 
 
 
-            const result = await response.json();
+            let result = await response.json();
+            if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
+            const clearId = result.data && result.data.room_info && result.data.room_info.clear_id;
+            if (result.success && clearId && String(clearId) !== this.lastClearId && effectiveAfter > 0) {
+                // IDs may restart after a clear; the old cursor can omit the first new rows.
+                params.set('after', '0');
+                const fresh = await fetch(`${this.getApiUrl('get-history.php')}?${params.toString()}`);
+                if (!fresh.ok) throw new Error(`HTTP ${fresh.status}`);
+                result = await fresh.json();
+            }
 
 
 
+            if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
             if (result.success) {
 
                 // ignore server baseline here to avoid skipping messages across devices
@@ -1567,6 +1646,7 @@ class SecureTransferApp {
 
 
 
+                if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
                 const history = (result.data && result.data.history) || [];
 
                 // Detect remote clears via clear_id and reset UI as needed
@@ -1574,11 +1654,8 @@ class SecureTransferApp {
                     const roomInfo = result.data && result.data.room_info ? result.data.room_info : null;
                     const serverClearId = roomInfo && roomInfo.clear_id ? String(roomInfo.clear_id) : null;
                     if (serverClearId) {
-                        if (this.lastClearId === null) {
-                            // First observation — record without clearing
-                            this.lastClearId = serverClearId;
-                        } else if (this.lastClearId !== serverClearId) {
-                            // Clear happened on server — wipe local view and reset counters
+                        if (this.lastClearId !== serverClearId) {
+                            // Includes the first observed clear: stale DOM must not survive it.
                             this.lastClearId = serverClearId;
                             this.lastMessageId = 0;
                             this.clearHistoryDisplay();
@@ -1614,6 +1691,7 @@ class SecureTransferApp {
                 // 更新统计信息
 
                 this.updateStats(result.data);
+                this._historySyncedGeneration = historyGeneration;
                 this._historyLoading = false;
                 return (typeof appendedCount === 'number') ? appendedCount : history.length;
             } else {
@@ -1635,6 +1713,7 @@ class SecureTransferApp {
     // 显示历史记录
 
     async displayHistory(history) {
+        const displayRoom=this.currentRoom;
 
         const historyList = document.getElementById('historyList');
         let appended = 0;
@@ -1706,6 +1785,7 @@ class SecureTransferApp {
 
 
 
+            if(displayRoom!==this.currentRoom)return 0;
             historyList.appendChild(historyItem);
             appended++;
 
@@ -1763,6 +1843,7 @@ class SecureTransferApp {
                 </div>
 
             `;
+            this.copyMessageButton(container, decryptedContent);
 
         } catch (error) {
 
@@ -1811,6 +1892,7 @@ class SecureTransferApp {
     async renderFile(container, item) {
 
         const fileInfo = JSON.parse(item.content);
+        const fileRoom = this.currentRoom;
 
         
 
@@ -1857,7 +1939,7 @@ class SecureTransferApp {
 
                         <div class="bubble-actions">
 
-                            <button type="button" class="voice-play-btn btn-secondary" data-filename="${this.escapeHtml(fileInfo.filename || '')}" data-name="${this.escapeHtml(fileInfo.name || 'voice.webm')}" data-encrypted="${fileInfo.encrypted ? 'true' : 'false'}" data-mime="${this.escapeHtml(fileInfo.mime || fileInfo.type || 'audio/webm')}"
+                            <button type="button" class="voice-play-btn btn-secondary" data-filename="${this.escapeHtml(fileInfo.filename || '')}" data-name="${this.escapeHtml(fileInfo.name || 'voice.webm')}" data-encrypted="${fileInfo.encrypted ? 'true' : 'false'}" data-mime="${this.escapeHtml(fileInfo.mime || fileInfo.type || 'audio/webm')}">
                                 <svg class="icon" viewBox="0 0 24 24" fill="currentColor">
                                     <path d="M8,5.14V19.14L19,12.14L8,5.14Z"/>
                                 </svg>
@@ -1904,6 +1986,7 @@ class SecureTransferApp {
 
             }
 
+            this.decorateFile(container, fileInfo, fileRoom);
             return;
 
         }
@@ -1986,21 +2069,23 @@ class SecureTransferApp {
 
                 fileInfo.name,
 
-                !!fileInfo.encrypted
+                !!fileInfo.encrypted, fileRoom
 
             ));
 
         }
+        this.decorateFile(container, fileInfo, fileRoom);
 
     }
 
 
 
-    async downloadFile(filename, originalName, isEncrypted) {
+    async downloadFile(filename, originalName, isEncrypted, room = this.currentRoom) {
+        if (room !== this.currentRoom) return;
 
         try {
 
-            const url = this.getApiUrl('download.php') + `?room=${encodeURIComponent(this.currentRoom)}&file=${encodeURIComponent(filename)}`;
+            const url = this.getApiUrl('download.php') + `?room=${encodeURIComponent(room)}&file=${encodeURIComponent(filename)}`;
 
 
 
@@ -2026,7 +2111,9 @@ class SecureTransferApp {
 
                 if (!decryptedBlob) { throw new Error('解密失败'); }
 
+                if(room!==this.currentRoom)return;
                 const downloadUrl = URL.createObjectURL(decryptedBlob);
+                if(!this.downloadUrls)this.downloadUrls=new Set();this.downloadUrls.add(downloadUrl);
 
 
 
@@ -2042,7 +2129,7 @@ class SecureTransferApp {
 
 
 
-                URL.revokeObjectURL(downloadUrl);
+                setTimeout(()=>{URL.revokeObjectURL(downloadUrl);if(this.downloadUrls)this.downloadUrls.delete(downloadUrl);},30000);
 
             } else {
 
@@ -2078,7 +2165,45 @@ class SecureTransferApp {
 
     // 清空房间
 
+    setClearSyncPending(pending) {
+        this._clearSyncPending = pending;
+        if (pending) {
+            this._clearDisabledControls = [...document.querySelectorAll('#sendBtn, #fileInput, #voiceRecordBtn, #clearRoomBtn')].map(element => [element, element.disabled]);
+            for (const [element] of this._clearDisabledControls) element.disabled = true;
+        } else {
+            for (const [element, disabled] of this._clearDisabledControls || []) element.disabled = disabled;
+            this._clearDisabledControls = null;
+        }
+    }
+
+    async syncClearedRoom() {
+        if (this._clearSyncRunning) return false;
+        this._clearSyncRunning = true;
+        try {
+            // Drain any pre-clear response before the authoritative post-clear GET.
+            if (this._historyPromise) await this._historyPromise;
+            await this.loadHistory(true, true);
+            if (this._historySyncedGeneration === this._historyGeneration) {
+                this.setClearSyncPending(false);
+                this.messageStatus('房间同步完成，可以发送');
+                return true;
+            }
+            this.messageStatus('清空后同步未完成，发送、上传和录音暂不可用。');
+            const retry = document.createElement('button');
+            retry.type = 'button'; retry.textContent = '重试房间同步';
+            retry.onclick = () => this.syncClearedRoom();
+            document.getElementById('messageSendStatus').append(retry);
+            return false;
+        } finally { this._clearSyncRunning = false; }
+    }
+
     async clearRoom() {
+
+        if (this._clearSyncPending) return;
+        if (this.messageSending || this.messageUncertain || this.isUploading || this.queueRunning || this.voiceRecorder && this.voiceRecorder.state === 'recording') {
+            this.showNotification('请先处理发送中的文字、录音或文件传输，再清空房间', 'warning');
+            return;
+        }
 
         if (!this.currentRoom) {
 
@@ -2090,7 +2215,7 @@ class SecureTransferApp {
 
 
 
-        if (!confirm('确定要清空当前房间的所有消息和文件吗？此操作不可撤销。')) {
+        if (!confirm('确定清空当前房间在所有设备上的文字、文件和语音记录吗？这不会删除已下载到设备的文件；房间内的清空操作不可撤销。')) {
 
             return;
 
@@ -2098,6 +2223,9 @@ class SecureTransferApp {
 
 
 
+        this.setClearSyncPending(true);
+        this._historyGeneration = (this._historyGeneration || 0) + 1;
+        this.messageStatus('清空后正在同步房间，请稍候…');
         try {
 
             const response = await fetch(this.getApiUrl('clear-room.php'), {
@@ -2128,6 +2256,8 @@ class SecureTransferApp {
 
             if (result.success) {
 
+                if (this._historyPromise) await this._historyPromise;
+
                 this.clearHistoryDisplay();
 
                 this.lastMessageId = 0;
@@ -2140,17 +2270,21 @@ class SecureTransferApp {
 
                 }
 
-                this.showNotification('房间已清空', 'success');
+                if (await this.syncClearedRoom()) this.showNotification('房间已清空', 'success');
 
             } else {
 
                 this.showNotification('操作失败: ' + (result.error || '清空失败'), 'error');
+                await this.syncClearedRoom();
 
             }
 
         } catch (error) {
 
             console.error('清空房间失败:', error);
+
+            // A lost POST response is not permission to re-POST; only refresh state.
+            await this.syncClearedRoom();
 
             this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
 
@@ -2166,7 +2300,9 @@ class SecureTransferApp {
 
         const historyList = document.getElementById('historyList');
 
+        this.releaseMedia();
         historyList.innerHTML = '<div class="empty-state">暂无消息</div>';
+        this.updateBatchDownload();
 
     }
 
@@ -2317,11 +2453,15 @@ class SecureTransferApp {
 
         notification.className = `notification notification-${type}`;
 
+        notification.setAttribute('role', type === 'error' ? 'alert' : 'status');
+        notification.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
+        notification.setAttribute('aria-atomic', 'true');
+
         notification.innerHTML = `
 
             <span class="notification-message">${this.escapeHtml(message)}</span>
 
-            <button class="notification-close">×</button>
+            <button type="button" class="notification-close" aria-label="关闭通知">×</button>
 
         `;
 
@@ -2329,7 +2469,20 @@ class SecureTransferApp {
 
         // 添加到页面
 
-        document.body.appendChild(notification);
+        let stack = document.getElementById('notificationStack');
+        if (!stack) {
+            stack = document.createElement('div');
+            stack.id = 'notificationStack';
+            stack.className = 'notification-stack';
+            Object.assign(stack.style, {
+                position: 'fixed', right: '16px', bottom: '16px', zIndex: '10000',
+                display: 'flex', flexDirection: 'column', gap: '8px',
+                maxWidth: 'calc(100vw - 32px)', pointerEvents: 'none'
+            });
+            document.body.appendChild(stack);
+        }
+        Object.assign(notification.style, { position: 'relative', inset: 'auto', pointerEvents: 'auto' });
+        stack.appendChild(notification);
 
 
 
@@ -2389,6 +2542,7 @@ class SecureTransferApp {
 
     closeModal() {
 
+        this.releaseMedia();
         document.getElementById('modal').style.display = 'none';
 
     }
@@ -2622,6 +2776,7 @@ SecureTransferApp.prototype.initializeVoiceControls = function() {
 };
 
 SecureTransferApp.prototype.startVoiceRecording = async function() {
+    if (this._clearSyncPending) return;
     if (!this.voiceSupported) {
         this.showNotification('当前浏览器不支持语音录制', 'warning');
         return;
@@ -3391,6 +3546,7 @@ SecureTransferApp.prototype.validateAudioData = function(blob, expectedMime) {
 };
 
 SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, fileInfo) {
+    const voiceRoom=this.currentRoom;
     if (!button || !audioEl || !fileInfo) {
         return;
     }
@@ -3582,6 +3738,7 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
             throw new Error('音频数据处理后无效');
         }
 
+        if(voiceRoom!==this.currentRoom || !audioEl.isConnected) {cleanup();return;}
         const objectUrl = URL.createObjectURL(finalBlob);
         audioEl.dataset.objectUrl = objectUrl;
         audioEl.dataset.state = 'loading';
@@ -4142,15 +4299,9 @@ SecureTransferApp.prototype.initializeClientSession = async function(options = {
 
     const storedBaseline = this.getStoredClientBaseline(this.clientId);
 
-    if (storedBaseline !== null) {
-
-        this.updateClientBaseline(storedBaseline, { persist: false, clientId: this.clientId });
-
-    } else if (typeof this.clientJoinBaseline !== 'number') {
-
-        this.clientJoinBaseline = 0;
-
-    }
+    // Baselines belong to this room/client session, not the previous room.
+    // Prefer a successful presence response; local storage is an offline fallback.
+    this.clientJoinBaseline = 0;
 
     const data = await this.registerClientPresence({
 
@@ -4350,6 +4501,7 @@ SecureTransferApp.prototype.setupLifecycleHandlers = function() {
 
 
 SecureTransferApp.prototype.loadClients = async function() {
+    const clientsRoom=this.currentRoom;
 
     if (!this.currentRoom) return;
 
@@ -4361,7 +4513,7 @@ SecureTransferApp.prototype.loadClients = async function() {
 
         const data = await res.json().catch(() => null);
 
-        if (!data) return;
+        if (!data || clientsRoom!==this.currentRoom) return;
 
 
 
@@ -4391,7 +4543,7 @@ SecureTransferApp.prototype.loadClients = async function() {
 
     } catch (error) {
 
-        console.warn('loadClients failed:', err);
+        console.warn('loadClients failed:', error);
 
     }
 
@@ -4550,13 +4702,11 @@ SecureTransferApp.prototype.renderClients = function(clients) {
 
         .map(client => {
 
-            const idFull = client.id || '';
-
-            const idShort = this.escapeHtml(idFull.slice(0, 8));
+            const idFull = String(client.id || '');
+            // Text escaping alone does not protect quoted data attributes.
+            const idAttr = this.escapeHtml(idFull).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
             const isMe = idFull === this.clientId;
-
-            const meTag = isMe ? '<span class="tag">本机</span>' : '';
 
             const lastSeenTs = Number(client.last_seen || now);
             const joinedTs = Number(client.joined_at || lastSeenTs);
@@ -4573,13 +4723,26 @@ SecureTransferApp.prototype.renderClients = function(clients) {
                        seconds < 3600 ? `${Math.floor(seconds / 60)}m` : 
                        `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`;
 
-            const ua = this.escapeHtml(String(client.ua || ''));
-            const ip = this.escapeHtml(String(client.ip || ''));
-            const ipHtml = ip ? ` <span class=\"ip\">(${ip})</span>` : '';
+            const rawUa = String(client.ua || '');
+            // Prefer specific browser tokens over the compatibility tokens in most UAs.
+            const browser = /Edg(?:e|A|iOS)?\//i.test(rawUa) ? 'Edge' :
+                /OPR\/|Opera\//i.test(rawUa) ? 'Opera' :
+                /SamsungBrowser\//i.test(rawUa) ? 'Samsung Internet' :
+                /Firefox\/|FxiOS\//i.test(rawUa) ? 'Firefox' :
+                /Chrome\/|CriOS\//i.test(rawUa) ? 'Chrome' :
+                /Safari\//i.test(rawUa) ? 'Safari' : '';
+            const os = /iPhone|iPad|iPod/i.test(rawUa) ? 'iOS' :
+                /Android/i.test(rawUa) ? 'Android' :
+                /Windows/i.test(rawUa) ? 'Windows' :
+                /CrOS/i.test(rawUa) ? 'ChromeOS' :
+                /Macintosh|Mac OS X/i.test(rawUa) ? 'macOS' :
+                /Linux/i.test(rawUa) ? 'Linux' : '';
+            const name = isMe ? '这台设备' : ([browser, os].filter(Boolean).join(' · ') || '其他设备');
+            const ua = this.escapeHtml(rawUa || '未提供');
+            const ip = this.escapeHtml(String(client.ip || '未提供'));
+            const kickBtn = !isMe ? `<button type="button" class="btn-link kick-client" data-client="${idAttr}">断开</button>` : '';
 
-            const kickBtn = !isMe ? `<button type="button" class="btn-link kick-client" data-client="${this.escapeHtml(idFull)}">断开</button>` : '';
-
-            return `<div class="client-item" data-client="${this.escapeHtml(idFull)}" data-joined="${joinedTs}"><span class="cid">${idShort}</span> ${meTag}<span class="ago">已在线 ${rel}</span><span class="u">${ua}</span>${kickBtn}</div>`;
+            return `<div class="client-item" data-client="${idAttr}" data-joined="${joinedTs}"><div class="client-summary"><span class="client-name">${this.escapeHtml(name)}</span><span class="ago">已在线 ${rel}</span>${kickBtn}</div><div class="client-ip">IP 地址：<span class="ip">${ip}</span></div><details class="client-details"><summary>设备详情</summary><dl><dt>设备标识</dt><dd class="cid">${this.escapeHtml(idFull || '未提供')}</dd><dt>浏览器信息</dt><dd class="u">${ua}</dd></dl></details></div>`;
 
         })
 
@@ -4590,24 +4753,6 @@ SecureTransferApp.prototype.renderClients = function(clients) {
     box.innerHTML = html;
 
     this.attachClientActions();
-
-    // Append IP addresses next to UA in the rendered list
-    try {
-        const ipMap = new Map((Array.isArray(clients) ? clients : []).map(c => [String(c.id || ''), String(c.ip || '')]));
-        document.querySelectorAll('#clientsList .client-item').forEach(el => {
-            const id = el.getAttribute('data-client') || '';
-            const ip = ipMap.get(id);
-            if (ip) {
-                const u = el.querySelector('.u');
-                if (u && !u.querySelector('.ip')) {
-                    const span = document.createElement('span');
-                    span.className = 'ip';
-                    span.textContent = ` (${ip})`;
-                    u.appendChild(span);
-                }
-            }
-        });
-    } catch (_) {}
 
     // Start local ticker to update online durations without extra network calls
     this.startClientsTickerTimer();
@@ -4770,6 +4915,7 @@ SecureTransferApp.prototype.copyRoomLink = function() {
 
 
 SecureTransferApp.prototype.joinOrCreateRoom = async function() {
+    if (!this.guardRoomChange()) return;
 
     const input = document.getElementById('roomIdInput');
 
@@ -4873,6 +5019,7 @@ SecureTransferApp.prototype.joinOrCreateRoom = async function() {
 
 
 SecureTransferApp.prototype.createNewRoom = async function() {
+    if (!this.guardRoomChange()) return;
 
     try {
 
@@ -5014,6 +5161,7 @@ SecureTransferApp.prototype.addLocalMessage = function(id, text, timestampSec) {
                 </span>
             </div>
         `;
+        this.copyMessageButton(container, text);
         historyList.appendChild(container);
         this.scrollToBottom();
     } catch (_) {}

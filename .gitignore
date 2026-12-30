@@ -1,7 +1,20 @@
-rooms/*.json
-rooms/*.lock
-uploads/*
-!rooms/.gitkeep
-!uploads/.gitkeep
-debug.log
+# Runtime room state and uploaded payloads
+/rooms/*
+!/rooms/.gitkeep
+/uploads/*
+!/uploads/.gitkeep
+
+# Locks, incomplete transfers and temporary files
+*.lock
+*.part
+*.tmp
+*.temp
+.state-*
+cipheroom-resumable-*/
+
+# Local configuration, credentials and diagnostics
+.env
+.env.*
+!.env.example
 *.log
+.DS_Store

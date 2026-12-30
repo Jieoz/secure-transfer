@@ -34,6 +34,8 @@ $result = withRoomLock($room, function ($data) use ($id, $actorId) {
                 if (!isset($msg['type']) || $msg['type'] !== 'message') {
                     return [$data, ['error' => '只能消费文本消息']];
                 }
+                // Seed the watermark for rooms created before persistent item IDs.
+                $data['item_sequence'] = max((int)($data['item_sequence'] ?? 0), (int)$msg['id']);
                 array_splice($data['messages'], $idx, 1);
                 $found = true;
                 break;

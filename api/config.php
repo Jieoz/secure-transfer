@@ -97,7 +97,7 @@ function isKnownClient($roomData, $clientId) {
     return $clientId !== '' && isset($roomData['clients']) && is_array($roomData['clients']) && isset($roomData['clients'][$clientId]);
 }
 
-function getClientPublicRecord($client, $includeSensitive = false) {
+function getClientPublicRecord($client, $includeSensitive = true) {
     $client = is_array($client) ? $client : [];
     $ua = isset($client['ua']) ? (string)$client['ua'] : '';
     $record = [
@@ -114,7 +114,7 @@ function getClientPublicRecord($client, $includeSensitive = false) {
     return $record;
 }
 
-function getPublicClients($clients, $includeSensitive = false) {
+function getPublicClients($clients, $includeSensitive = true) {
     if (!is_array($clients)) {
         return [];
     }
@@ -127,6 +127,8 @@ function getPublicClients($clients, $includeSensitive = false) {
 
 function getPublicHistoryRecord($item, $includeSensitive = false) {
     $item = is_array($item) ? $item : [];
+    // Server-only idempotency marker; never expose through public history.
+    unset($item['_upload_id']);
     if (!$includeSensitive && isset($item['ip'])) {
         unset($item['ip']);
     }
@@ -266,11 +268,35 @@ function loadRoomData($room) {
 
 function saveRoomData($room, $data) {
     $file = getRoomFile($room);
-    // Add LOCK_EX to reduce concurrent write corruption
-    return file_put_contents($file, json_encode($data, JSON_UNESCAPED_UNICODE), LOCK_EX);
+    // Atomic replacement avoids a crash truncating committed upload receipts.
+    $encoded = json_encode($data, JSON_UNESCAPED_UNICODE);
+    if ($encoded === false) return false;
+    $temporary = tempnam(ROOMS_DIR, '.room-');
+    if ($temporary === false) return false;
+    $written = file_put_contents($temporary, $encoded, LOCK_EX);
+    if ($written === false || !rename($temporary, $file)) {
+        @unlink($temporary);
+        return false;
+    }
+    return $written;
 }
 
 function withRoomLock($room, $callback) {
+    // Shared lifecycle gate: cleanup may only sweep when no room is updating.
+    $storageLock = fopen(ROOMS_DIR . '/.storage.lock', 'c');
+    if (!$storageLock || !flock($storageLock, LOCK_SH)) {
+        if ($storageLock) fclose($storageLock);
+        return ['success' => false, 'error' => '无法锁定存储'];
+    }
+    try {
+        return withRoomLockInternal($room, $callback);
+    } finally {
+        flock($storageLock, LOCK_UN);
+        fclose($storageLock);
+    }
+}
+
+function withRoomLockInternal($room, $callback) {
     $file = getRoomFile($room);
     $lockFile = $file . '.lock';
     $lockHandle = fopen($lockFile, 'c');
@@ -311,8 +337,8 @@ function withRoomLock($room, $callback) {
 }
 
 // Compute the next global item ID across messages and files (prevents collisions)
-function nextItemId($data) {
-    $maxId = 0;
+function nextItemId(&$data) {
+    $maxId = max(0, (int)($data['item_sequence'] ?? 0));
     if (isset($data['messages']) && is_array($data['messages'])) {
         foreach ($data['messages'] as $m) {
             if (isset($m['id'])) {
@@ -329,7 +355,17 @@ function nextItemId($data) {
             }
         }
     }
-    return $maxId + 1;
+    // Recover old rooms whose retained client baselines exceed live item IDs.
+    if (isset($data['clients']) && is_array($data['clients'])) {
+        foreach ($data['clients'] as $client) {
+            if (isset($client['baseline_id']) && is_numeric($client['baseline_id'])) {
+                $maxId = max($maxId, (int)$client['baseline_id']);
+            }
+        }
+    }
+    // Keep IDs unique even when the highest/last live record is consumed.
+    $data['item_sequence'] = $maxId + 1;
+    return $data['item_sequence'];
 }
 
 function formatFileSize($bytes) {
@@ -339,45 +375,59 @@ function formatFileSize($bytes) {
     return round($bytes / pow(1024, $factor), 2) . ' ' . $sizes[$factor];
 }
 
+function isSiteStoredFilename($name) {
+    return is_string($name) && preg_match('/^[a-f0-9]{13}\.[0-9]{8}_[0-9]{10}(?:\.[a-z0-9]{1,8})?$/D', $name);
+}
+
 function cleanupOldFiles() {
-    $now = time();
-
-    // 清理超过1小时未访问的房间
-    $files = glob(ROOMS_DIR . '/*.json');
-    foreach ($files as $file) {
-        $data = json_decode(file_get_contents($file), true);
-        if ($data) {
-            $lastAccess = $data['last_access'] ?? filemtime($file);
-            if (($now - $lastAccess) > FILE_TTL) {
-                // 删除关联的上传文件
-                if (isset($data['files'])) {
-                    foreach ($data['files'] as $fileRecord) {
-                        $fileInfo = json_decode($fileRecord['content'], true);
-                        if ($fileInfo && isset($fileInfo['filename'])) {
-                            $uploadFile = UPLOADS_DIR . '/' . $fileInfo['filename'];
-                            if (file_exists($uploadFile)) {
-                                unlink($uploadFile);
-                            }
-                        }
-                    }
+    $gate = fopen(ROOMS_DIR . '/.storage.lock', 'c');
+    if (!$gate) return;
+    if (!flock($gate, LOCK_EX | LOCK_NB)) { fclose($gate); return; }
+    try {
+        $now = time();
+        $referenced = [];
+        $expiredReferences = [];
+        $completeScan = true;
+        foreach (glob(ROOMS_DIR . '/*.json') as $file) {
+            $room = basename($file, '.json');
+            if (!preg_match('/^(?:[a-zA-Z0-9]{3,12}|[a-zA-Z]+-[a-f0-9]{6}|[a-f0-9]{16})$/D', $room) || is_link($file) || !is_file($file)) continue;
+            $lock = fopen($file . '.lock', 'c');
+            if (!$lock) { $completeScan = false; continue; }
+            if (!flock($lock, LOCK_EX | LOCK_NB)) { fclose($lock); $completeScan = false; continue; }
+            $data = json_decode(file_get_contents($file), true);
+            if (!is_array($data)) {
+                $completeScan = false;
+            } else {
+                $expired = $now - (int)($data['last_access'] ?? filemtime($file)) > FILE_TTL;
+                $names = [];
+                foreach (($data['files'] ?? []) as $record) {
+                    $info = json_decode($record['content'] ?? '', true);
+                    if (is_array($info) && isset($info['filename']) && isSiteStoredFilename($info['filename'])) $names[$info['filename']] = true;
                 }
-                // 删除房间文件
-                unlink($file);
+                if ($expired && @unlink($file)) {
+                    $expiredReferences += $names;
+                } else {
+                    $referenced += $names;
+                }
             }
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
-    }
-
-    // 清理孤立的上传文件（超过1小时的）
-    $uploadFiles = glob(UPLOADS_DIR . '/*');
-    foreach ($uploadFiles as $file) {
-        if (($now - filemtime($file)) > FILE_TTL) {
-            unlink($file);
+        // A failed read means absence of a reference cannot be established safely.
+        if (!$completeScan) return;
+        foreach (glob(UPLOADS_DIR . '/*') as $file) {
+            $name = basename($file);
+            if (!isSiteStoredFilename($name) || is_link($file) || !is_file($file) || isset($referenced[$name])) continue;
+            if (isset($expiredReferences[$name]) || $now - filemtime($file) > FILE_TTL) @unlink($file);
         }
+    } finally {
+        flock($gate, LOCK_UN);
+        fclose($gate);
     }
 }
 
 // 定期清理（10%概率）
-if (rand(1, 10) === 1) {
+if (!defined('CIPHEROOM_READ_ONLY_LIFECYCLE') && rand(1, 10) === 1) {
     cleanupOldFiles();
 }
 ?>
