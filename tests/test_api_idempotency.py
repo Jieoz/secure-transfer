@@ -16,7 +16,7 @@ import urllib.request
 
 SOURCE = Path(os.environ.get('CIPHEROOM_TEST_SOURCE', Path(__file__).resolve().parents[1])).resolve()
 PHP = shlex.split(os.environ.get('PHP_CMD', 'php'))
-SCRATCH = Path(os.environ.get('TMPDIR', Path.home() / '.hermes/cache/scratch'))
+SCRATCH = Path(tempfile.gettempdir())
 
 
 class Fixture(unittest.TestCase):
