@@ -28,7 +28,7 @@ header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 
 // 处理OPTIONS请求
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     http_response_code(200);
     exit();
 }
@@ -40,10 +40,10 @@ define('MAX_FILE_SIZE', 500 * 1024 * 1024); // 500MB
 define('FILE_TTL', 60 * 60); // 1小时无活动后清理
 
 // 确保目录存在
-if (!is_dir(ROOMS_DIR)) {
+if (!defined('CIPHEROOM_READ_ONLY_LIFECYCLE') && !is_dir(ROOMS_DIR)) {
     mkdir(ROOMS_DIR, 0755, true);
 }
-if (!is_dir(UPLOADS_DIR)) {
+if (!defined('CIPHEROOM_READ_ONLY_LIFECYCLE') && !is_dir(UPLOADS_DIR)) {
     mkdir(UPLOADS_DIR, 0755, true);
 }
 
@@ -229,7 +229,7 @@ function loadRoomData($room) {
 
     $data = json_decode(file_get_contents($file), true);
     if (!is_array($data)) {
-        $data = [];
+        throw new RuntimeException('房间数据无法读取', 500);
     }
 
     $data = array_merge($defaults, $data);
@@ -332,7 +332,7 @@ function withRoomLockInternal($room, $callback) {
     } catch (Exception $e) {
         @flock($lockHandle, LOCK_UN);
         @fclose($lockHandle);
-        return ['success' => false, 'error' => $e->getMessage()];
+        return ['success' => false, 'error' => $e->getMessage(), 'status' => in_array($e->getCode(), [400, 409, 429], true) ? $e->getCode() : 500];
     }
 }
 
@@ -379,52 +379,7 @@ function isSiteStoredFilename($name) {
     return is_string($name) && preg_match('/^[a-f0-9]{13}\.[0-9]{8}_[0-9]{10}(?:\.[a-z0-9]{1,8})?$/D', $name);
 }
 
-function cleanupOldFiles() {
-    $gate = fopen(ROOMS_DIR . '/.storage.lock', 'c');
-    if (!$gate) return;
-    if (!flock($gate, LOCK_EX | LOCK_NB)) { fclose($gate); return; }
-    try {
-        $now = time();
-        $referenced = [];
-        $expiredReferences = [];
-        $completeScan = true;
-        foreach (glob(ROOMS_DIR . '/*.json') as $file) {
-            $room = basename($file, '.json');
-            if (!preg_match('/^(?:[a-zA-Z0-9]{3,12}|[a-zA-Z]+-[a-f0-9]{6}|[a-f0-9]{16})$/D', $room) || is_link($file) || !is_file($file)) continue;
-            $lock = fopen($file . '.lock', 'c');
-            if (!$lock) { $completeScan = false; continue; }
-            if (!flock($lock, LOCK_EX | LOCK_NB)) { fclose($lock); $completeScan = false; continue; }
-            $data = json_decode(file_get_contents($file), true);
-            if (!is_array($data)) {
-                $completeScan = false;
-            } else {
-                $expired = $now - (int)($data['last_access'] ?? filemtime($file)) > FILE_TTL;
-                $names = [];
-                foreach (($data['files'] ?? []) as $record) {
-                    $info = json_decode($record['content'] ?? '', true);
-                    if (is_array($info) && isset($info['filename']) && isSiteStoredFilename($info['filename'])) $names[$info['filename']] = true;
-                }
-                if ($expired && @unlink($file)) {
-                    $expiredReferences += $names;
-                } else {
-                    $referenced += $names;
-                }
-            }
-            flock($lock, LOCK_UN);
-            fclose($lock);
-        }
-        // A failed read means absence of a reference cannot be established safely.
-        if (!$completeScan) return;
-        foreach (glob(UPLOADS_DIR . '/*') as $file) {
-            $name = basename($file);
-            if (!isSiteStoredFilename($name) || is_link($file) || !is_file($file) || isset($referenced[$name])) continue;
-            if (isset($expiredReferences[$name]) || $now - filemtime($file) > FILE_TTL) @unlink($file);
-        }
-    } finally {
-        flock($gate, LOCK_UN);
-        fclose($gate);
-    }
-}
+require_once __DIR__ . '/storage-cleanup.php';
 
 // 定期清理（10%概率）
 if (!defined('CIPHEROOM_READ_ONLY_LIFECYCLE') && rand(1, 10) === 1) {

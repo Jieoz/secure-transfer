@@ -74,14 +74,19 @@ function findUploadReceipt($roomData, $uploadId) {
 
 // Both legacy POST and completed resumable payloads enter this one storage path.
 // The room lock covers the move and record commit, so cleanup cannot race the move.
-function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename = null, $uploadId = null, $clientId = null) {
+function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename = null, $uploadId = null, $clientId = null, $identity = null, $fingerprint = null) {
     $dirCheck = ensureUploadDirectory();
     if (!$dirCheck['success']) {
         return $dirCheck;
     }
     $filename = $filename === null ? newStoredFilename($metadata['name']) : $filename;
     $path = UPLOADS_DIR . '/' . $filename;
-    $result = withRoomLock($room, function ($roomData) use ($source, $metadata, $httpUpload, $filename, $path, $uploadId, $clientId) {
+    $result = withRoomLock($room, function ($roomData) use ($source, $metadata, $httpUpload, $filename, $path, $uploadId, $clientId, $identity, $fingerprint) {
+        if ($identity !== null) {
+            $receipt = lookupRequestReceipt($roomData, $identity, 'upload', $fingerprint);
+            if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'upload', $receipt)];
+            admitRequestReceipt($roomData, $identity);
+        }
         if ($clientId !== null && !isKnownClient($roomData, $clientId)) {
             return [$roomData, ['error' => '未登记的客户端不能上传文件']];
         }
@@ -120,7 +125,9 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
         }
         $roomData['files'][] = $record;
         $roomData['last_access'] = time();
-        return [$roomData, uploadRecordResult($record)];
+        $response = uploadRecordResult($record);
+        if ($identity !== null) $response = recordRequestReceipt($roomData, $identity, 'upload', $response, $fingerprint);
+        return [$roomData, $response];
     });
     if ((!$result['success'] || isset($result['data']['error'])) && $httpUpload) {
         @unlink($path);

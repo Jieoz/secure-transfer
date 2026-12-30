@@ -1,5 +1,6 @@
 <?php
 require_once 'config.php';
+require_once __DIR__ . '/request-receipts.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     respond(false, null, '只支持POST请求');
@@ -33,10 +34,13 @@ if (!$message['encrypted'] && strlen($message['data']) > 5000) {
     respond(false, null, '消息长度不能超过5000字符');
 }
 
-// 加载房间数据
-$roomData = loadRoomData($room);
+$identity = requestIdentity($input);
+$fingerprint = requestFingerprint($message);
 
-$result = withRoomLock($room, function($roomData) use ($message) {
+$result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint) {
+    $receipt = lookupRequestReceipt($roomData, $identity, 'message', $fingerprint);
+    if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'message', $receipt)];
+    admitRequestReceipt($roomData, $identity);
     // 创建消息记录
     $messageRecord = [
         'id' => nextItemId($roomData),
@@ -50,10 +54,12 @@ $result = withRoomLock($room, function($roomData) use ($message) {
     $roomData['messages'][] = $messageRecord;
     $roomData['last_access'] = time();
 
-    return [$roomData, ['id' => $messageRecord['id']]];
+    $response = recordRequestReceipt($roomData, $identity, 'message', ['id' => $messageRecord['id']], $fingerprint);
+    return [$roomData, $response];
 });
 
 if (!$result['success']) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? '保存消息失败');
 }
 

@@ -54,12 +54,26 @@ if ($file['size'] > MAX_FILE_SIZE) {
 }
 
 require_once __DIR__ . '/upload-storage.php';
+require_once __DIR__ . '/request-receipts.php';
+$identity = requestIdentity($_POST);
 $metadata = uploadMetadata($file, $_POST);
 if (isset($metadata['error'])) {
     respond(false, null, $metadata['error']);
 }
-$result = saveUploadedPayload($room, $file['tmp_name'], $metadata, true);
+$fingerprint = null;
+if ($identity !== null) {
+    $payloadHash = hash_file('sha256', $file['tmp_name']);
+    if ($payloadHash === false) {
+        http_response_code(500);
+        respond(false, null, '无法读取上传内容');
+    }
+    $fields = $_POST;
+    unset($fields['room'], $fields['client_id'], $fields['request_id']);
+    $fingerprint = requestFingerprint([$metadata, $file['name'], $file['type'], $fields, $payloadHash]);
+}
+$result = saveUploadedPayload($room, $file['tmp_name'], $metadata, true, null, null, null, $identity, $fingerprint);
 if (!$result['success'] || isset($result['data']['error'])) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? ($result['data']['error'] ?? '保存文件记录失败'));
 }
 respond(true, $result['data']);

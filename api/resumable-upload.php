@@ -41,11 +41,8 @@ if ($clientId === '') transferError('缺少或无效的client_id');
 if (!in_array($action, ['init', 'status', 'chunk', 'complete', 'cancel'], true)) transferError('上传操作无效');
 
 // TMPDIR must resolve outside this site's webroot; directory and state are private.
-$webroot = realpath(dirname(__DIR__));
-$private = rtrim(sys_get_temp_dir(), '/') . '/cipheroom-resumable-' . substr(hash('sha256', $webroot), 0, 20);
-if (is_link($private) || (!is_dir($private) && !@mkdir($private, 0700, true))) transferError('无法创建私有上传目录', 500);
-$resolved = realpath($private);
-if ($resolved === false || $resolved === $webroot || strpos($resolved . '/', $webroot . '/') === 0 || (fileperms($private) & 0077)) transferError('上传临时目录不安全', 500);
+try { $private = privateUploadDirectory(true); }
+catch (Exception $e) { transferError($e->getMessage(), 500); }
 // A single stable lock also makes expiry deletion safe; no per-task lock-file leaks.
 $gate = fopen($private . '/.tasks.lock', 'c');
 if (!$gate) transferError('无法锁定上传任务', 500);
@@ -53,26 +50,11 @@ if (!$gate) transferError('无法锁定上传任务', 500);
 if (!flock($gate, LOCK_EX)) transferError('无法锁定上传任务', 500);
 
 $now = time();
-$activeTasks = 0;
-$clientTasks = 0;
-foreach (glob($private . '/*.json') as $path) {
-    $taskId = basename($path, '.json');
-    if (!preg_match('/^[a-f0-9]{64}$/D', $taskId) || is_link($path) || !is_file($path)) continue;
-    $task = json_decode(@file_get_contents($path), true);
-    if (!is_array($task) || (int)($task['expires_at'] ?? 0) <= $now) {
-        @unlink($private . '/' . $taskId . '.part');
-        @unlink($path);
-    } elseif (empty($task['complete']) && empty($task['cancelled'])) {
-        $activeTasks++;
-        if ($task['room'] === $room && $task['client_id'] === $clientId) $clientTasks++;
-    }
-}
-// Recover process-crash leftovers without creating an unbounded second payload store.
-foreach (array_merge(glob($private . '/*.part'), glob($private . '/.state-*')) as $path) {
-    $base = basename($path);
-    if (is_link($path) || !is_file($path)) continue;
-    if ((preg_match('/^[a-f0-9]{64}\.part$/D', $base) || strpos($base, '.state-') === 0) && $now - filemtime($path) > FILE_TTL) @unlink($path);
-}
+$cleanupSummary = ['failed' => 0, 'skipped' => 0, 'would_remove_tasks' => 0, 'removed_tasks' => 0];
+$taskCounts = cleanupUploadTasksLocked($private, false, $cleanupSummary, $room, $clientId);
+if ($cleanupSummary['failed']) transferError('无法清理上传任务', 500);
+$activeTasks = $taskCounts['active'];
+$clientTasks = $taskCounts['client'];
 
 if ($action === 'init') {
     foreach (['size', 'file_name', 'file_type', 'encrypted', 'originalName', 'originalType', 'originalSize', 'isVoice', 'voiceDuration', 'voiceMime'] as $key) {

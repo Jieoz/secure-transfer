@@ -1,0 +1,8 @@
+# Example /etc/cron.d/cipheroom-cleanup (do not install without site approval).
+# Replace /srv/cipheroom, confirm www-data, PHP ini and TMPDIR match PHP-FPM.
+# stdout is a real JSON receipt; preserve exit 1 (failure) / 2 (busy).
+# Parent deployment may capture stdout to a same-directory temporary summary,
+# then atomically rename it after exit, preserving PHP's actual exit code.
+SHELL=/bin/sh
+PATH=/usr/bin:/bin
+* * * * * www-data /usr/bin/timeout 50s /usr/bin/php7.0 /srv/cipheroom/bin/cleanup.php --json
