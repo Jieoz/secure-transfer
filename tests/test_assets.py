@@ -45,5 +45,29 @@ class ServedAssetsRegression(unittest.TestCase):
         self.assertEqual(len(directories), 1, 'HTML mixes asset generations')
 
 
+class BrowserFixtureDependenciesRegression(unittest.TestCase):
+    def test_browser_fixture_serves_offline_stream_dependencies(self):
+        import urllib.error
+        import urllib.request
+        from php_server import IsolatedPHP
+        dependencies = ('stream-crypto.js', 'vendor/libsodium-0.9.0.js',
+                        'vendor/libsodium-wrappers-0.9.0.js')
+        with IsolatedPHP(browser=True) as server:
+            http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for relative in dependencies:
+                with self.subTest(asset=relative):
+                    try:
+                        response = http.open(server.url + '/' + relative, timeout=5)
+                    except urllib.error.HTTPError as error:
+                        with error:
+                            self.assertEqual(error.code, 200, relative + ' must be served offline')
+                        continue
+                    with response:
+                        self.assertEqual(response.status, 200)
+                        actual = response.read()
+                    self.assertEqual(actual, (ROOT / relative).read_bytes(),
+                                     'browser fixture omits or changes a runtime dependency')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

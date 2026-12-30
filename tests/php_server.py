@@ -29,11 +29,12 @@ class IsolatedPHP:
             for name in ('rooms', 'uploads'):
                 (self.web / name).mkdir()
             if self.browser:
-                # Byte copies only, including crypto.js; never inspect its contents.
+                # Copy canonical browser sources and all local runtime dependencies.
                 for item in self.source.iterdir():
                     if item.is_file() and item.suffix in ('.js', '.html', '.css'):
                         shutil.copy2(item, self.web / item.name)
-                shutil.copytree(self.source / 'assets', self.web / 'assets')
+                for directory in ('assets', 'vendor'):
+                    shutil.copytree(self.source / directory, self.web / directory)
             private = self.root / 'private'
             private.mkdir(mode=0o700)
             self.env = dict(os.environ, TMPDIR=str(private))
