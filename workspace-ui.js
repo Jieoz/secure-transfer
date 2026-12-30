@@ -88,41 +88,64 @@
     }
     input.addEventListener('input', grow);
     input.addEventListener('focus', grow);
+    input.addEventListener('paste', event => {
+      if (!event.clipboardData?.files?.length) return;
+      event.preventDefault();
+      getApp()?.handleFileSelect({target:{files:event.clipboardData.files}});
+    });
     $('pasteBtn').addEventListener('click', async () => { await getApp()?.pasteFromClipboard(); grow(); });
     document.querySelectorAll('[data-add-files]').forEach(button => button.addEventListener('click', () => $('uploadArea').click()));
     document.querySelectorAll('[data-copy-room]').forEach(button => button.addEventListener('click', () => $('copyRoomBtn').click()));
-    // Same canonical link as app.copyRoomLink; no fragment or internal state.
-    function roomLink() {
-      const room = getApp()?.currentRoom;
-      return room ? `${location.origin}${location.pathname}?room=${encodeURIComponent(room)}` : null;
-    }
-    function showShare(link) {
+    // Generate exactly once per user selection; never wrap a second invitation for copy or QR.
+    function showShare() {
       const instance = getApp();
-      if (!instance || !link) return;
-      instance.showModal('分享房间', '<div class="share-room"><p>用另一台设备扫码，或复制链接打开同一房间。</p><div id="roomQr" class="room-qr"></div><label for="shareRoomLink">房间链接</label><input id="shareRoomLink" name="share-link" readonly autocomplete="off" spellcheck="false"><button id="shareCopyBtn" class="btn btn-primary" type="button">复制房间链接</button><p class="share-note">仅向你信任的人分享。二维码只在本机生成。</p></div>');
-      $('shareRoomLink').value = link;
-      $('shareRoomLink').addEventListener('click', e => e.target.select());
-      $('shareCopyBtn').addEventListener('click', () => instance.copyRoomLink());
-      try {
-        const qr = window.qrcode(0, 'M');
-        qr.addData(link); qr.make();
-        $('roomQr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 20, scalable: true, title: '房间链接二维码', alt: '扫描后打开下方房间链接' });
-      } catch (_) {
-        $('roomQr').textContent = '暂时无法生成二维码，请复制下方链接。';
-      }
-    }
-    $('shareRoomBtn').addEventListener('click', () => {
-      const link = roomLink();
-      if (!link) { getApp()?.showNotification('房间尚未准备好，请稍后再试', 'warning'); return; }
-      if (mobile.matches && typeof navigator.share === 'function') {
-        // Invoke before any await/Promise boundary to preserve user activation.
+      if (!instance?.currentRoom) return instance?.showNotification('房间尚未准备好', 'warning');
+      const ready = instance.roomMode === 'e2ee-v1' && !!window.encryption.roomKey;
+      instance.showModal('分享房间', `<div class="share-room">
+        <label for="shareKind">分享方式</label><select id="shareKind">
+        ${ready ? '<option value="full">完整链接（包含密钥）</option>' : ''}
+        <option value="address">仅房间地址</option>
+        ${ready ? '<option value="password">口令邀请</option>' : ''}</select>
+        <div id="passwordOptions" hidden><label for="sharePassword">口令（8–256 个字符，请另行发送）</label>
+        <input type="password" id="sharePassword" autocomplete="new-password" minlength="8" maxlength="256">
+        <button id="generateInvite" type="button" class="btn btn-secondary">生成口令邀请</button></div>
+        <p id="shareScope" role="status"></p><div id="roomQr" class="room-qr"></div>
+        <label for="shareRoomLink">房间链接</label><input id="shareRoomLink" name="share-link" readonly autocomplete="off" spellcheck="false">
+        <div class="share-actions"><button id="shareCopyBtn" class="btn btn-primary" type="button" disabled>复制房间链接</button>
+        <button id="nativeShareBtn" class="btn btn-secondary" type="button" disabled>系统分享</button></div>
+        <p class="share-note">二维码仅在本机生成。已获得的密钥和已下载的文件无法收回。</p></div>`);
+      const output=$('shareRoomLink'), kind=$('shareKind'), copy=$('shareCopyBtn'), native=$('nativeShareBtn');
+      const scope=$('shareScope'), qrBox=$('roomQr'), pass=$('sharePassword');
+      native.hidden=typeof navigator.share!=='function';
+      let generation=0;
+      function reset() { generation++;output.value='';qrBox.replaceChildren();copy.disabled=native.disabled=true; }
+      async function generate() {
+        reset();const revision=generation;
         try {
-          navigator.share({ title: '密链 Cipheroom 房间', url: link }).catch(error => {
-            if (error?.name !== 'AbortError') showShare(link);
-          });
-        } catch (error) { if (error?.name !== 'AbortError') showShare(link); }
-      } else showShare(link);
-    });
+          const link=await instance.shareLink(kind.value,kind.value==='password'?{password:pass.value}:{});
+          if(!output.isConnected || revision!==generation)return;
+          output.value=link;copy.disabled=native.disabled=false;
+          if(kind.value==='password')scope.textContent='邀请已生成。请通过其他渠道单独发送口令。';
+          const qr=window.qrcode(0,'M');qr.addData(link);qr.make();
+          qrBox.innerHTML=qr.createSvgTag({cellSize:5,margin:20,scalable:true,title:'房间链接二维码',alt:'扫描后打开下方房间链接'});
+        } catch(error) {if(revision===generation)scope.textContent=output.value?'二维码生成失败，请复制链接。':error.message;}
+      }
+      function choose() {
+        reset();pass.value='';$('passwordOptions').hidden=kind.value!=='password';
+        scope.textContent=kind.value==='full'?'持有链接的人可以解密此房间，请只发给可信的人。':kind.value==='password'?'口令只在本机处理，不会随链接发送。':instance.roomMode==='e2ee-v1'?'地址不含密钥，其他设备需要另行解锁。':'旧版房间使用服务器加密设置。';
+        if(kind.value!=='password')generate();
+      }
+      kind.addEventListener('change',choose);pass.addEventListener('input',reset);
+      $('generateInvite').addEventListener('click',generate);
+      output.addEventListener('click',e=>e.target.select());
+      copy.addEventListener('click',()=>instance.copyRoomLink(output.value));
+      native.addEventListener('click',async()=>{
+        try {await navigator.share({title:'密链 Cipheroom 房间',url:output.value});}
+        catch(error) {if(error.name!=='AbortError')scope.textContent='系统分享不可用，请复制链接。';}
+      });
+      choose();
+    }
+    $('shareRoomBtn').addEventListener('click',showShare);
     let retentionPending = false, retentionRoom = null;
     function duration(seconds) {
       if (seconds % 86400 === 0) return `${seconds / 86400} 天`;

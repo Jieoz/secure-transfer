@@ -162,86 +162,30 @@ class SecureTransferApp {
 
 
     async init() {
-
-        // 首先初始化API路径
-
-        if (this.initApiPathV2) {
-
-            await this.initApiPathV2();
-
-        } else {
-
-            await this.initApiPath();
-
-        }
-
-
-
-        // 初始化房间和密钥
-
-        const roomInfo = await window.encryption.initializeRoom();
-
-        this.currentRoom = roomInfo.roomId;
-
-        await this.initializeClientSession();
-
-        // 更新UI
-
-        this.updateRoomInfo();
-        this.updateRoomBadge && this.updateRoomBadge();
-
-        this.updateEncryptionStatus();
-
+        // Parse credentials locally before any API or state reconciliation.
+        const initial = window.location.href;
+        if (this.initApiPathV2) await this.initApiPathV2();
+        else await this.initApiPath();
         this.initializeTheme();
-
         this.bindEvents();
-        await this.restoreTransfers();
+        this.bindKeyControls();
+        this.updateEncryptionStatus();
+        this.setupLifecycleHandlers();
         window.addEventListener('pagehide', () => this.releaseMedia());
-
+        window.addEventListener('hashchange',()=>{
+            if(!/^#(?:key|invite)=/.test(window.location.hash) || !this.guardRoomChange())return;
+            this.enterInvitation(window.location.href).catch(error=>this.showNotification(error.message,'error'));
+        });
         try {
-            if (this.currentRoom) {
-                this.showNotification(`已进入房间 ${this.currentRoom}`, 'info');
-            }
-        } catch (_) {}
-
-
-
-        // 加载初始历史记录
-
-        await this.loadHistory(true);
-        
-
-
-        // 开始轮询消息
-
-        this.startPolling();
-
-
-
-        // 检查服务器配置（静默默认）
-
-        this.checkServerConfig();
-
-        // Page/network lifecycle optimizations for cross-device use
-        if (this.setupLifecycleHandlers) {
-            this.setupLifecycleHandlers();
+            if (new URL(initial).searchParams.has('room') || /^#(?:key|invite)=/.test(new URL(initial).hash)) await this.enterInvitation(initial);
+            else await this.createNewRoom();
+            await this.restoreTransfers();
+            if (window.CipheroomStream) await window.CipheroomStream.cleanup();
+        } catch (error) {
+            this.setKeyState('error', '房间尚未就绪：' + error.message);
+            this.showNotification('房间尚未就绪：' + error.message, 'error');
         }
-
-        // Ensure room badge is visible after init
-        if (this.updateRoomBadge) this.updateRoomBadge();
-
-        // 如房间存在但未携带密钥，提示导入密钥
-
-        try {
-
-            this.startClientHeartbeat();
-
-            this.refreshClientsPeriodically();
-
-            this.loadClients();
-
-        } catch (_) {}
-
+        this.checkServerConfig();
     }
 
 
@@ -321,289 +265,7 @@ class SecureTransferApp {
 
 
 
-    // 加入/创建房间
-
-    async joinOrCreateRoom() {
-
-        const inputValue = document.getElementById('roomIdInput').value.trim();
-
-
-
-        if (!inputValue) {
-
-            // 输入为空，创建新房间
-
-            return this.createNewRoom();
-
-        }
-
-
-
-        try {
-
-            let roomId;
-
-
-
-            // 检查是否为完整链接
-
-            if (inputValue.includes('room=')) {
-
-                const url = new URL(inputValue, window.location.href);
-
-                // URL 跳转：如果输入的是包含 room 的链接，直接跳转过去
-
-                roomId = url.searchParams.get('room');
-
-                // 解析链接片段中的 key（#key=...），并导入到本地
-
-                try {
-
-                    const hashParams = new URLSearchParams((url.hash || '').replace(/^#/, ''));
-
-                    const keyFromLink = hashParams.get('key');
-
-                    if (keyFromLink) {
-
-                        const keyB64 = decodeURIComponent(keyFromLink);
-
-                        await window.encryption.importRoomKey(keyB64, { roomId: roomId });
-
-                    }
-
-                } catch (_) { /* ignore */ }
-
-            } else {
-
-                // 直接作为房间代码
-
-                roomId = inputValue;
-
-            }
-
-
-
-            if (!roomId) {
-
-                this.showNotification('无效的房间号或链接', 'error');
-
-                return;
-
-            }
-
-
-
-            // 验证房间格式：PIN码
-
-            if (!/^\d{6}$/.test(roomId) &&                      // 6位数字PIN
-
-                !/^[a-zA-Z0-9]{3,12}$/.test(roomId) &&          // 简化的自定义房间号
-
-                !/^[a-zA-Z]+-[a-f0-9]{6}$/.test(roomId) &&      // 旧版本格式
-
-                !/^[a-f0-9]{16}$/.test(roomId)) {               // 最旧版本格式
-
-                this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
-
-                return;
-
-            }
-
-
-
-            // 停止当前轮询
-
-            this.stopPolling();
-
-
-
-            // 切换到新房间
-
-            this.currentRoom = roomId;
-
-            this.lastMessageId = 0;
-
-            this.lastClearId = null;
-            
-            // 清空自己消息ID记录
-            if (this._ownMessageIds) {
-                this._ownMessageIds.clear();
-            }
-
-            if (this.voiceCache) {
-
-                this.voiceCache.clear();
-
-            }
-
-
-
-            // 重新初始化加密
-
-            await window.encryption.initializeRoom(roomId);
-
-            await this.initializeClientSession();
-
-            // 更新URL和UI
-
-            this.updateURL();
-
-            this.updateRoomInfo();
-            this.updateRoomBadge && this.updateRoomBadge();
-
-            this.updateEncryptionStatus();
-
-    
-
-            // 清空历史记录显示
-
-            this.clearHistoryDisplay();
-
-
-
-            // 重新开始轮询和加载历史
-
-            await this.loadHistory(true);
-
-            this.startPolling();
-
-
-
-            this.showNotification(`已加入房间 ${roomId}`, 'success');
-
-
-
-        } catch (error) {
-
-            console.error('加入房间失败:', error);
-
-            this.showNotification('加入房间失败：' + (error && error.message ? error.message : error), 'error');
-
-        }
-
-    }
-
-
-
-    // 创建新房间
-
-    async createNewRoom() {
-
-        try {
-
-            // 停止当前轮询
-
-            this.stopPolling();
-
-
-
-            // 生成6位PIN码
-
-            const roomId = Math.floor(100000 + Math.random() * 900000).toString();
-
-
-
-            this.currentRoom = roomId;
-
-            this.lastMessageId = 0;
-
-            this.lastClearId = null;
-            
-            // 清空自己消息ID记录
-            if (this._ownMessageIds) {
-                this._ownMessageIds.clear();
-            }
-
-            if (this.voiceCache) {
-
-                this.voiceCache.clear();
-
-            }
-
-
-
-            // 重新初始化加密
-
-            await window.encryption.initializeRoom(roomId);
-
-            await this.initializeClientSession();
-
-            // 更新URL和UI
-
-            this.updateURL();
-
-            this.updateRoomInfo();
-            
-            this.updateEncryptionStatus();
-            this.updateRoomBadge && this.updateRoomBadge();
-
-
-
-            // 清空历史记录显示
-
-            this.clearHistoryDisplay();
-
-
-
-            // 重新开始轮询和加载历史
-
-            await this.loadHistory(true);
-
-            this.startPolling();
-
-
-
-            this.showNotification(`已创建新房间 ${roomId}`, 'success');
-
-
-
-        } catch (error) {
-
-            console.error('创建房间失败:', error);
-
-            this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
-
-        }
-
-    }
-
-
-
-    // 更新URL
-
-    updateURL() {
-
-        if (!this.currentRoom) {
-            return 0;
-        }
-
-        const newUrl = new URL(window.location.href);
-        newUrl.searchParams.set('room', this.currentRoom);
-        window.history.replaceState({}, '', newUrl);
-
-    }
-
-
-
-    // 复制房间链接
-
-    copyRoomLink() {
-
-        if (!this.currentRoom) {
-
-            this.showNotification('操作失败: 当前没有房间', 'error');
-
-            return;
-
-        }
-
-
-
-        const link = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(this.currentRoom)}`;
-
-        this.copyTextToClipboard(link);
-
-    }
+    // Room admission and sharing are defined once, alongside the presence handlers below.
 
 
 
@@ -1106,8 +768,8 @@ class SecureTransferApp {
         return Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
     }
 
-    pendingMessageKey(room = this.currentRoom, client = this.clientId) {
-        return 'cipheroom-pending-message-v1:' + room + ':' + client;
+    pendingMessageKey(room = this.currentRoom, client = this.clientId, instance = this.roomInstance) {
+        return 'cipheroom-pending-message-v1:' + room + ':' + client + (instance ? ':' + instance : '');
     }
 
     async requestJSON(url, options = {}) {
@@ -1130,15 +792,15 @@ class SecureTransferApp {
     }
 
     pendingIsCurrent(record) {
-        return record.room === this.currentRoom && record.clientId === this.clientId;
+        return !this._bindingInvalid && !this._forgetting && record.room === this.currentRoom && record.clientId === this.clientId && (record.roomInstance || null)===(this.roomInstance || null);
     }
 
     savePendingMessage(record) {
         // Persist only the prepared opaque payload, not a second plaintext draft.
-        const {room, clientId, requestId, payload, firstSubmittedAt, draftVersion, expired, blocked} = record;
-        const key=this.pendingMessageKey(room,clientId), existing=localStorage.getItem(key);
+        const {room, roomInstance, clientId, requestId, payload, firstSubmittedAt, draftVersion, expired, blocked} = record;
+        const key=this.pendingMessageKey(room,clientId,roomInstance || null), existing=localStorage.getItem(key);
         if(existing && JSON.parse(existing).requestId!==requestId)throw new Error('另一项发送尚未核对，请保持本页并核对记录');
-        localStorage.setItem(key, JSON.stringify({room,clientId,requestId,payload,firstSubmittedAt,draftVersion,expired,blocked}));
+        localStorage.setItem(key, JSON.stringify({room,roomInstance,clientId,requestId,payload,firstSubmittedAt,draftVersion,expired,blocked}));
         record.persisted = true;
     }
 
@@ -1185,7 +847,7 @@ class SecureTransferApp {
 
     async finishPendingMessage(record, data, removed = false) {
         const current=this.pendingIsCurrent(record);
-        try { const key=this.pendingMessageKey(record.room,record.clientId), existing=localStorage.getItem(key);if(!existing || JSON.parse(existing).requestId===record.requestId)localStorage.removeItem(key); }
+        try { const key=this.pendingMessageKey(record.room,record.clientId,record.roomInstance || null), existing=localStorage.getItem(key);if(!existing || JSON.parse(existing).requestId===record.requestId)localStorage.removeItem(key); }
         catch (_) { record.expired=true;this.messageStatus('结果已确认，但本地状态清理失败；请保留本页后重试。');return; }
         if(this.messageUncertain===record)this.messageUncertain=null;
         if(!current)return;
@@ -1202,7 +864,8 @@ class SecureTransferApp {
     }
 
     async confirmPendingMessage(record, allowPost = true) {
-        if(this._messageFlight || this._clearSyncPending || !this.pendingIsCurrent(record))return;
+        if(this._forgetting || this._messageFlight || this._clearSyncPending || !this.pendingIsCurrent(record))return;
+        if(this.roomMode==='e2ee-v1' && (this._checkingKey || !this.hasBoundKey() || record.payload?.encrypted!==true || record.payload?.envelopeVersion!==1))return;
         this._messageFlight=true;this.messageSending=true;
         const settle=async state=>{
             if(!state || !['committed','removed','missing'].includes(state.state))throw new Error('无效回执');
@@ -1237,7 +900,8 @@ class SecureTransferApp {
 
     async sendMessage() {
         const input=document.getElementById('messageInput');
-        if(!input || this._clearSyncPending || this.messageSending || this._pendingStorageBlocked)return;
+        if(!input || this._checkingKey || this._roomEntryBusy || this._forgetting || this._clearSyncPending || this.messageSending || this._pendingStorageBlocked)return;
+        if (this._bindingInvalid || this.roomMode === 'e2ee-v1' && !this.hasBoundKey()) {this.showNotification('房间已锁定，请先导入完整链接或口令邀请', 'warning');return;}
         let record=this.messageUncertain;
         if(record && this.pendingIsCurrent(record)) {if(!record.blocked)return this.confirmPendingMessage(record);return;}
         const room=this.currentRoom, clientId=this.clientId, draft=input.value, draftVersion=this._draftVersion || 0;
@@ -1245,8 +909,9 @@ class SecureTransferApp {
         this.messageSending=true;this.messageStatus('准备发送…');
         try {
             const payload=await window.encryption.encryptMessage(draft.trim());
-            if(room!==this.currentRoom || clientId!==this.clientId)return;
-            record={room,clientId,requestId:this.requestId(),payload,firstSubmittedAt:Date.now(),draft,draftVersion};
+            if(room!==this.currentRoom || clientId!==this.clientId || this._forgetting)return;
+            if(this.roomMode==='e2ee-v1' && (payload.encrypted!==true || payload.envelopeVersion!==1))throw new Error('消息未能加密，未发送');
+            record={room,roomInstance:this.roomInstance,clientId,requestId:this.requestId(),payload,firstSubmittedAt:Date.now(),draft,draftVersion};
             this.messageUncertain=record;
         } catch(error) {this.messageStatus('准备失败，草稿保留：'+error.message,true);return;}
         finally {this.messageSending=false;}
@@ -1270,6 +935,8 @@ class SecureTransferApp {
 
     releaseMedia() {
         this._previewVersion=(this._previewVersion||0)+1;
+        this.voiceCache?.clear();
+        for(const output of this._streamOutputs || [])if(output.purpose!=='save')this.releaseOutput(output).catch(()=>{});
         if(this.previewController)this.previewController.abort();
         if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
         document.querySelectorAll('audio[data-object-url]').forEach(audio=>{audio.pause();URL.revokeObjectURL(audio.dataset.objectUrl);audio.removeAttribute('data-object-url');audio.removeAttribute('src');});
@@ -1283,7 +950,7 @@ class SecureTransferApp {
         const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='file-select-checkbox';checkbox.setAttribute('aria-label','选择 '+(fileInfo.name||'文件'));
         checkbox.addEventListener('change',()=>this.updateBatchDownload());container.prepend(checkbox);
         if(fileInfo.voice) {
-            const button=document.createElement('button');button.type='button';button.className='download-btn';button.textContent='下载语音';button.addEventListener('click',()=>this.downloadFile(fileInfo.filename,fileInfo.name,!!fileInfo.encrypted,room));
+            const button=document.createElement('button');button.type='button';button.className='download-btn';button.textContent='下载语音';button.addEventListener('click',()=>this.downloadFile(fileInfo.filename,fileInfo.name,!!fileInfo.encrypted,room,fileInfo));
             container.append(button);
         }
         if(/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(fileInfo.type || fileInfo.mime || '')) {
@@ -1297,13 +964,45 @@ class SecureTransferApp {
         if(!bar) {bar=document.createElement('div');bar.className='batch-download-bar';const anchor=document.querySelector('.history-stage');if(anchor)anchor.before(bar);else document.body.append(bar);}
         const selected=[...document.querySelectorAll('.file-select-checkbox:checked')];bar.hidden=selected.length===0;bar.textContent='已选择 '+selected.length+' 项；浏览器可能询问多文件下载权限。';
         const button=document.createElement('button');button.type='button';button.textContent='逐个下载';button.addEventListener('click',async()=>{
-            button.disabled=true;for(const box of selected) {const row=box.closest('.history-item');if(!row || row._fileRoom!==this.currentRoom)break;const info=row._fileInfo;await this.downloadFile(info.filename,info.name,!!info.encrypted,row._fileRoom);}
+            button.disabled=true;for(const box of selected) {const row=box.closest('.history-item');if(!row || row._fileRoom!==this.currentRoom)break;const info=row._fileInfo;await this.downloadFile(info.filename,info.name,!!info.encrypted,row._fileRoom,info);}
             button.disabled=false;
         });bar.append(button);
     }
 
+    async releaseOutput(output) {
+        if(output.releasing)return output.releasing;
+        if(output.timer)clearTimeout(output.timer);
+        if(output.url)URL.revokeObjectURL(output.url);
+        output.releasing=Promise.resolve().then(()=>output.cleanup?.()).finally(()=>this._streamOutputs?.delete(output));
+        return output.releasing;
+    }
+
+    async streamFile(fileInfo, room, purpose, signal) {
+        if(this._forgetting || room!==this.currentRoom || !window.encryption.roomKey || !fileInfo?.fileEnvelope)throw new Error('请先解锁房间或重新载入文件');
+        const controller=new AbortController(),abort=()=>controller.abort();
+        if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+        const generation=this._historyGeneration;
+        this._downloads ||= new Set();this._streamOutputs ||= new Set();
+        const job={room,controller};this._downloads.add(job);
+        this.setKeyState('decrypting');
+        job.done=(async()=>{
+            const response=await fetch(this.getApiUrl('download.php')+'?room='+encodeURIComponent(room)+'&file='+encodeURIComponent(fileInfo.filename),{cache:'no-store',signal:controller.signal});
+            if(!response.ok)throw new Error('下载失败 HTTP '+response.status);
+            const result=await window.CipheroomStream.download(response,fileInfo.fileEnvelope,window.encryption,{signal:controller.signal});
+            if(controller.signal.aborted || this._forgetting || room!==this.currentRoom || generation!==this._historyGeneration){await result.cleanup?.();throw new Error('下载已停止');}
+            const blob=result.file || result.blob;
+            if(!blob){await result.cleanup?.();throw new Error('未能保存解密文件');}
+            const output={room,purpose,blob,cleanup:result.cleanup};this._streamOutputs.add(output);
+            return output;
+        })();
+        try {const output=await job.done;this.updateEncryptionStatus();return output;}
+        catch(error){if(!this._forgetting)this.setKeyState('error','解密失败：'+error.message);throw error;}
+        finally{signal?.removeEventListener('abort',abort);this._downloads.delete(job);}
+    }
+
     async fetchFileBlob(fileInfo, room, signal) {
         if(room!==this.currentRoom)throw new Error('房间已切换');
+        if(this.roomMode==='e2ee-v1' || fileInfo.fileEnvelope)return (await this.streamFile(fileInfo,room,'preview',signal)).blob;
         const response=await fetch(this.getApiUrl('download.php')+'?room='+encodeURIComponent(room)+'&file='+encodeURIComponent(fileInfo.filename),{cache:'no-store',signal});
         if(!response.ok)throw new Error('取回失败 HTTP '+response.status);
         const blob=await response.blob();
@@ -1335,17 +1034,21 @@ class SecureTransferApp {
         if(this.previewUrl) {URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
         const body=document.getElementById('modalBody');body.textContent='预览失败：'+text;
         const retry=document.createElement('button');retry.type='button';retry.textContent='重试预览';retry.onclick=()=>this.previewImage(info,room);
-        const download=document.createElement('button');download.type='button';download.textContent='下载文件';download.onclick=()=>this.downloadFile(info.filename,info.name,!!info.encrypted,room);body.append(retry,download);
+        const download=document.createElement('button');download.type='button';download.textContent='下载文件';download.onclick=()=>this.downloadFile(info.filename,info.name,!!info.encrypted,room,info);body.append(retry,download);
     }
     // 文件选择处理
     async handleFileSelect(event) {
         if (this._clearSyncPending) return;
+        if (this._checkingKey || this._bindingInvalid || this._forgetting || this._roomEntryBusy || this.roomMode==='e2ee-v1' && !this.hasBoundKey()) {
+            if(event.target.type==='file')event.target.value='';
+            return this.showNotification('请先解锁房间再添加文件','warning');
+        }
         if (!this.currentRoom) return this.showNotification('请先加入一个房间', 'error');
         const files = Array.from(event.target.files || []);
         this.ensureTransferUI();
         for (const file of files) {
             if (file.size > 500 * 1024 * 1024) { this.showNotification(file.name + ' 超过 500MB 限制', 'error'); continue; }
-            this.transfers.push({ id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2), file, name: file.name, room: this.currentRoom, clientId: this.clientId, state: 'waiting', offset: 0, options: {} });
+            this.transfers.push({ id: 'task-' + this.requestId(), file, name: file.name, room: this.currentRoom, roomInstance:this.roomInstance, clientId: this.clientId, state: 'waiting', offset: 0, options: {} });
         }
         if (event.target.type === 'file') event.target.value = '';
         this.renderTransfers();
@@ -1378,23 +1081,37 @@ class SecureTransferApp {
         }).join('');
     }
 
-    async pumpTransfers() {
+    pumpTransfers() {
+        if(this._queuePromise)return this._queuePromise;
+        const pending=this.runTransfers();
+        this._queuePromise=pending;
+        const reset=()=>{if(this._queuePromise===pending)this._queuePromise=null;};
+        pending.then(reset,reset);return pending;
+    }
+
+    async runTransfers() {
         if (this._clearSyncPending) return;
         if (this.queueRunning) return;
         this.queueRunning = true;
         try {
             let task;
-            while ((task = this.transfers.find(t => t.state === 'waiting' && t.room === this.currentRoom))) {
+            while (!this._bindingInvalid && !this._forgetting && (task = this.transfers.find(t => t.state === 'waiting' && t.room === this.currentRoom))) {
                 this.activeTransfer = task; this.isUploading = true; task.state = 'preparing'; this.renderTransfers();
                 try {
                     const result = await this.uploadFile(task.file, { ...task.options, task });
+                    if(!result?.success)throw new Error(result?.error || '传输未完成');
                     if (!['paused','cancelled'].includes(task.state)) {
                         task.state = 'uploaded'; task.result = result; task.offset = task.payload ? task.payload.size : task.file.size;
-                        await this.saveTransfer(task, true); task.file = null; task.payload = null;
+                        await this.saveTransfer(task, true);
+                        // A local cleanup failure must not turn a confirmed receipt into a retry.
+                        try {await this.discardPreparation(task);}catch(_){task.error='已提交，密文缓存清理未完成';}
+                        task.file = null; task.payload = null;
                     }
                 } catch (error) {
                     if (!['paused','cancelled'].includes(task.state)) { task.state = task.smallUncertain ? 'uncertain' : 'failed'; task.error = error.message || '网络错误'; }
                     await this.saveTransfer(task);
+                    if(task.state==='cancelled')await this.discardPreparation(task);
+                    if(task.state==='failed' || task.state==='uncertain')this.setKeyState('error',task.error);
                 } finally { if(task.finish) {task.finish(task.result || {success:false,error:task.error || '传输已暂停或取消'});task.finish=null;} this.activeTransfer = null; this.currentUpload = null; this.isUploading = false; this.renderTransfers(); }
             }
         } finally { this.queueRunning = false; }
@@ -1404,6 +1121,8 @@ class SecureTransferApp {
         const task = (this.transfers || []).find(t => t.id === id); if (!task) return;
         if (['resume','retry','restart'].includes(action)) {
             if (this._clearSyncPending) return;
+            if (this._bindingInvalid || this._forgetting || this._roomEntryBusy || this.roomMode==='e2ee-v1' && !this.hasBoundKey()) return this.showNotification('请先解锁房间','warning');
+            if ((task.roomInstance || null)!==(this.roomInstance || null)) return this.showNotification('此任务属于其他房间实例','warning');
             if (task.room !== this.currentRoom) return this.showNotification('请先进入任务所属房间 ' + task.room, 'warning');
             if (this.activeTransfer === task) return;
             if (task.restartRequired) {
@@ -1420,7 +1139,11 @@ class SecureTransferApp {
             if (task.xhr) task.xhr.abort();
             if (action !== 'pause' && task.uploadId) this.resumableRequest(task, 'cancel').catch(() => {});
             await this.saveTransfer(task, action !== 'pause');
-            if (action !== 'pause') { task.file = null; task.payload = null; }
+            if (action !== 'pause') {
+                if(task.preparing)await task.preparing.catch(()=>{});
+                await this.discardPreparation(task); task.file = null; task.payload = null;
+                if(task.finish){task.finish({success:false,error:'传输已取消'});task.finish=null;}
+            }
             if (action === 'remove') this.transfers = this.transfers.filter(t => t !== task);
             this.renderTransfers();
         }
@@ -1444,10 +1167,10 @@ class SecureTransferApp {
             await new Promise((resolve,reject) => {
                 const tx = db.transaction('tasks','readwrite'); const store = tx.objectStore('tasks');
                 if (remove) store.delete(task.id);
-                else store.put({id:task.id,name:task.name,room:task.room,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.options,smallUncertain:task.smallUncertain,requestId:task.requestId,firstSubmittedAt:task.firstSubmittedAt,receiptConflict:task.receiptConflict,restartRequired:!!task.restartRequired});
+                else store.put({id:task.id,name:task.fields?.fileEnvelope?'encrypted.bin':task.name,room:task.room,roomInstance:task.roomInstance,clientId:task.clientId,payload:task.payload,fields:task.fields,uploadId:task.uploadId,offset:task.offset,options:task.fields?.fileEnvelope?{}:task.options,smallUncertain:task.smallUncertain,requestId:task.requestId,firstSubmittedAt:task.firstSubmittedAt,receiptConflict:task.receiptConflict,restartRequired:!!task.restartRequired});
                 tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
-            }); task.persisted = !remove;
-        } catch (_) { task.persisted = false; }
+            }); task.persisted = !remove;return true;
+        } catch (_) { task.persisted = false;return false; }
     }
 
     async restoreTransfers() {
@@ -1455,7 +1178,12 @@ class SecureTransferApp {
         try {
             const db = await this.transferDatabase();
             const rows = await new Promise((resolve,reject) => { const r=db.transaction('tasks').objectStore('tasks').getAll(); r.onsuccess=()=>resolve(r.result); r.onerror=()=>reject(r.error); });
-            for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) this.transfers.push({...row,state:'restored',persisted:true});
+            for (const row of rows) if (!this.transfers.some(t => t.id === row.id)) {
+                if(row.fields?.fileEnvelope && row.room===this.currentRoom && row.roomInstance===this.roomInstance && window.encryption.roomKey) {
+                    try {row.name=(await window.CipheroomStream.openMetadata(row.payload,window.encryption)).name;}catch(_){row.name='加密文件';}
+                }
+                this.transfers.push({...row,state:'restored',persisted:true});
+            }
         } catch (_) {}
         await this.expireTransfers();
         this.renderTransfers();
@@ -1464,12 +1192,14 @@ class SecureTransferApp {
     async expireTransfers() {
         for(const task of this.transfers || []) {
             if(task.firstSubmittedAt && Date.now()-task.firstSubmittedAt>=3600000 && task.payload && task.payload.size<=4*1024*1024 && task!==this.activeTransfer) {
-                task.state='expired';task.payload=null;task.file=null;task.error='请核对记录后重新选择文件发起新操作';await this.saveTransfer(task,true);
+                task.state='expired';await this.discardPreparation(task);task.payload=null;task.file=null;task.error='请核对记录后重新选择文件发起新操作';await this.saveTransfer(task,true);
             }
         }
     }
 
     checkTransfer(task) {
+        if (this._bindingInvalid || this._forgetting || (task.roomInstance || null)!==(this.roomInstance || null))throw new Error('房间已切换');
+        if (this.roomMode==='e2ee-v1' && (!this.hasBoundKey() || task.payload && !task.fields?.fileEnvelope))throw new Error('请先解锁房间，或重新选择文件加密');
         if (task.room !== this.currentRoom) { task.state = 'paused'; throw new Error('房间已切换'); }
         if (['paused','cancelled'].includes(task.state)) throw new Error('传输已停止');
     }
@@ -1494,8 +1224,20 @@ class SecureTransferApp {
         } finally { if (task.controller === controller) task.controller = null; }
     }
 
+    async discardPreparation(task) {
+        if(task.payload?.format==='cipheroom-secretstream-v1')await window.CipheroomStream.remove(task.payload.id);
+    }
+
+    async readPayloadSlice(task,start,end) {
+        this.checkTransfer(task);
+        if(task.payload?.format==='cipheroom-secretstream-v1')return window.CipheroomStream.readSlice(task.payload,start,end);
+        if(this.roomMode==='e2ee-v1' || !(task.payload instanceof Blob))throw new Error('文件准备记录不可用，请重新选择文件');
+        return task.payload.slice(start,end,task.payload.type);
+    }
+
     async transmitPayload(task) {
         this.checkTransfer(task); task.state = 'uploading'; this.renderTransfers();
+        if(task.fields?.fileEnvelope)this.setKeyState('uploading');
         if (task.payload.size <= 4 * 1024 * 1024) {
             if(task.receiptConflict)throw new Error('上传标识冲突；已停止重试，请核对后发起新操作');
             const expired=()=>task.firstSubmittedAt && Date.now()-task.firstSubmittedAt>=3600000;
@@ -1514,10 +1256,12 @@ class SecureTransferApp {
             }
             task.firstSubmittedAt=task.firstSubmittedAt || Date.now();task.smallUncertain=true;
             await this.saveTransfer(task);
+            if(task.fields.fileEnvelope && !task.persisted)throw new Error('无法保存回执标识，尚未提交');
             this.checkTransfer(task);
             const form = new FormData(); for (const [key,value] of Object.entries(task.fields)) form.append(key,value);
             form.append('room',task.room);form.append('client_id',task.clientId || this.clientId);form.append('request_id',task.requestId);
-            form.append('file',task.payload,task.payload.name || task.name);
+            const body=await this.readPayloadSlice(task,0,task.payload.size);this.checkTransfer(task);
+            form.append('file',body,task.fields.fileEnvelope?'encrypted.bin':task.payload.name || task.name);
             try {
                 const data=await new Promise((resolve,reject)=>{
                     const xhr=new XMLHttpRequest();task.xhr=xhr;this.currentUpload=xhr;
@@ -1539,15 +1283,17 @@ class SecureTransferApp {
         let state;
         if (task.uploadId) state = await this.resumableRequest(task,'status');
         else {
-            state = await this.resumableRequest(task,'init',{...task.fields,size:task.payload.size,file_name:task.payload.name || task.name,file_type:task.payload.type || 'application/octet-stream'});
+            state = await this.resumableRequest(task,'init',{...task.fields,...(task.requestId?{request_id:task.requestId}:{}),size:task.payload.size,file_name:task.fields.fileEnvelope?'encrypted.bin':task.payload.name || task.name,file_type:task.payload.type || 'application/octet-stream'});
             task.uploadId = state.upload_id; await this.saveTransfer(task);
+            if(task.fields.fileEnvelope && !task.persisted)throw new Error('无法保存续传标识，尚未上传');
         }
         this.checkTransfer(task);
         if (state.complete) return {success:true,data:state.result};
         task.offset = Number(state.offset) || 0;
         while (task.offset < task.payload.size) {
             this.checkTransfer(task);
-            const start=task.offset; const chunk=task.payload.slice(start,start+2*1024*1024);
+            const start=task.offset; const chunk=await this.readPayloadSlice(task,start,Math.min(task.payload.size,start+2*1024*1024));
+            this.checkTransfer(task);
             const next=await this.resumableRequest(task,'chunk',{offset:start},chunk);
             if (!(Number(next.offset)>start && Number(next.offset)<=task.payload.size)) throw new Error('服务器返回无效断点');
             task.offset=Number(next.offset); await this.saveTransfer(task);this.renderTransfers();
@@ -1563,16 +1309,41 @@ class SecureTransferApp {
     }
 
     async uploadFile(file, options = {}) {
+        if (!this.currentRoom || this._checkingKey || this._bindingInvalid || this._forgetting || this._roomEntryBusy || this.roomMode==='e2ee-v1' && !this.hasBoundKey()) return {success:false,error:'请先解锁房间'};
         if (this._clearSyncPending) return {success:false,error:'清空后正在同步房间，请稍候'};
         if (!options.task) {
             this.ensureTransferUI();
-            const task={id:'task-'+Date.now()+'-'+Math.random().toString(36).slice(2),file,name:file.name,room:this.currentRoom,clientId:this.clientId,state:'waiting',offset:0,options};
+            const task={id:'task-'+this.requestId(),file,name:file.name,room:this.currentRoom,roomInstance:this.roomInstance,clientId:this.clientId,state:'waiting',offset:0,options};
             const done=new Promise(resolve=>{task.finish=resolve;});
             this.transfers.push(task);this.renderTransfers();this.pumpTransfers();
             return done;
         }
         const task=options.task;
-        if (!task.payload) {
+        if(task.payload && this.roomMode==='e2ee-v1') {
+            this.checkTransfer(task);
+            task.name=(await window.CipheroomStream.openMetadata(task.payload,window.encryption)).name;
+        }
+        if(this.roomMode==='e2ee-v1' && !task.payload) {
+            this.checkTransfer(task);
+            const stream=window.CipheroomStream;
+            if(!stream || !file)throw new Error('无法加密准备，请重新选择文件');
+            if(stream.predictWireSize(file.size)>524288000)throw new Error('加密后超过 500 MiB 上限，请选择更小的文件');
+            task.requestId=this.requestId();task.roomInstance=this.roomInstance;
+            const controller=new AbortController();task.controller=controller;
+            const meta=options.isVoice ? {voice:true,duration:Number(options.duration)||0} : {};
+            this.setKeyState('preparing');
+            try {
+                task.preparing=stream.encryptToStore(file,window.encryption,this.requestId(),meta,{signal:controller.signal,onProgress:({loaded,total})=>{
+                    task.error='加密 '+Math.floor(100*loaded/Math.max(1,total))+'%';this.renderTransfers();
+                }});
+                const desc=await task.preparing;
+                if(controller.signal.aborted || desc.size>524288000 || task.state==='cancelled') {await stream.remove(desc.id);throw new Error('加密已取消或超过上限');}
+                task.payload=desc;task.file=null;task.options={};task.error='';
+                task.fields={encrypted:'true',envelopeVersion:'1',originalName:'encrypted.bin',originalType:'application/octet-stream',originalSize:String(desc.size),fileEnvelope:JSON.stringify(desc)};
+                await this.saveTransfer(task);
+                if(!task.persisted)throw new Error('无法持久保存上传任务，尚未提交，请检查存储空间');
+            } finally {task.preparing=null;if(task.controller===controller)task.controller=null;}
+        } else if (!task.payload) {
             const formData = new FormData();
             const voiceOptions = options || {};
             const isVoice = voiceOptions.isVoice === true;
@@ -1608,7 +1379,9 @@ class SecureTransferApp {
             await this.saveTransfer(task);
         }
         this.checkTransfer(task);
+        if(task.fields?.fileEnvelope && !task.persisted)throw new Error('任务未保存，暂不能上传');
         const result = await this.transmitPayload(task);
+        if(task.fields?.fileEnvelope)this.updateEncryptionStatus();
         if (task.room === this.currentRoom && !['paused','cancelled'].includes(task.state)) {
             if (!this._ownMessageIds) this._ownMessageIds = new Set();
             if (result.data && result.data.id) this._ownMessageIds.add(result.data.id);
@@ -1682,6 +1455,7 @@ class SecureTransferApp {
 
     startPolling(immediate = false) {
         this.stopPolling();
+        if(this._forgetting || this._bindingInvalid || !this.currentRoom)return;
         if(document.hidden || navigator.onLine===false) {this.setSyncStatus(navigator.onLine===false?'离线，等待联网':'后台暂停同步');return;}
         const generation=this._pollGeneration;
         const schedule=delay=>{if(generation===this._pollGeneration)this.pollInterval=setTimeout(tick,delay);};
@@ -1731,7 +1505,7 @@ class SecureTransferApp {
     // 加载历史记录
 
     loadHistory(force = false, clearSync = false) {
-        if (this._clearSyncPending && !clearSync) return Promise.resolve(0);
+        if (this._bindingInvalid || this._forgetting || this._clearSyncPending && !clearSync) return Promise.resolve(0);
         if (this._historyPromise) return this._historyPromise;
         const pending = this._loadHistory(force);
         this._historyPromise = pending;
@@ -1787,6 +1561,7 @@ class SecureTransferApp {
             if (result.success) {
 
                 // ignore server baseline here to avoid skipping messages across devices
+                if(!this.checkRoomBinding(result.data)){this._historyLoading=false;return 0;}
 
                 if (result.data && Object.prototype.hasOwnProperty.call(result.data, 'encryption')) {
 
@@ -1802,6 +1577,17 @@ class SecureTransferApp {
 
                 if (historyRoom !== this.currentRoom || historyGeneration !== (this._historyGeneration || 0)) { this._historyLoading=false;return 0; }
                 const history = (result.data && result.data.history) || [];
+                if(this._checkingKey && this.roomMode==='e2ee-v1') {
+                    const authenticated=await this.verifyHistoryKey(history);
+                    if(this._forgetting || historyGeneration!==(this._historyGeneration||0)){this._historyLoading=false;return 0;}
+                    this._checkingKey=false;
+                    if(!authenticated) {
+                        window.encryption.clearKey();
+                        this.showNotification('密钥无法解开此房间的记录，请核对邀请','error');
+                    }
+                    this.updateEncryptionStatus();
+                    if(authenticated)await this.restorePendingMessage();
+                }
 
                 // Detect remote clears via clear_id and reset UI as needed
                 try {
@@ -1960,6 +1746,9 @@ class SecureTransferApp {
     }
 
     async renderMessage(container, item) {
+        if(this.roomMode==='e2ee-v1' && !window.encryption.roomKey) {
+            container.innerHTML='<div class="message-bubble"><div class="bubble-content">已锁定 · 加密消息</div></div>';return;
+        }
 
         try {
 
@@ -2004,7 +1793,7 @@ class SecureTransferApp {
 
         } catch (error) {
 
-            console.error('消息渲染失败:', error, item);
+            if(this.roomMode==='e2ee-v1')this.setKeyState('error','消息解密失败，请检查邀请');
 
             container.innerHTML = `
 
@@ -2048,8 +1837,16 @@ class SecureTransferApp {
 
     async renderFile(container, item) {
 
-        const fileInfo = JSON.parse(item.content);
+        const fileInfo = typeof item.content==='string'?JSON.parse(item.content):{...item.content};
         const fileRoom = this.currentRoom;
+        if(this.roomMode==='e2ee-v1' || fileInfo.fileEnvelope) {
+            if(!window.encryption.roomKey){container.innerHTML='<div class="message-bubble"><div class="bubble-content">已锁定 · 加密文件</div></div>';return;}
+            try {
+                const meta=await window.CipheroomStream.openMetadata(fileInfo.fileEnvelope,window.encryption);
+                Object.assign(fileInfo,{name:meta.name,type:meta.type,mime:meta.type,size:meta.plainBytes,voice:meta.voice===true,duration:meta.duration,encrypted:true});
+                if(fileInfo.voice){container.classList.remove('file');container.classList.add('voice');}
+            } catch(_) {container.innerHTML='<div class="message-bubble"><div class="bubble-content">文件信息解密失败</div></div>';this.setKeyState('error','文件信息解密失败');return;}
+        }
 
         
 
@@ -2226,7 +2023,7 @@ class SecureTransferApp {
 
                 fileInfo.name,
 
-                !!fileInfo.encrypted, fileRoom
+                !!fileInfo.encrypted, fileRoom, fileInfo
 
             ));
 
@@ -2237,10 +2034,20 @@ class SecureTransferApp {
 
 
 
-    async downloadFile(filename, originalName, isEncrypted, room = this.currentRoom) {
+    async downloadFile(filename, originalName, isEncrypted, room = this.currentRoom, fileInfo) {
         if (room !== this.currentRoom) return;
 
         try {
+            if(this.roomMode==='e2ee-v1' || fileInfo?.fileEnvelope) {
+                this.showNotification('正在下载并解密…','info');
+                const output=await this.streamFile(fileInfo,room,'save');
+                if(this._forgetting || room!==this.currentRoom){await this.releaseOutput(output);return;}
+                const a=document.createElement('a');output.url=URL.createObjectURL(output.blob);
+                a.href=output.url;a.download=originalName || 'download';document.body.appendChild(a);a.click();a.remove();
+                // Keep the OPFS backing file alive while the browser consumes its object URL.
+                output.timer=setTimeout(()=>this.releaseOutput(output).catch(()=>{}),120000);
+                this.showNotification('已解密，下载开始','success');return;
+            }
 
             const url = this.getApiUrl('download.php') + `?room=${encodeURIComponent(room)}&file=${encodeURIComponent(filename)}`;
 
@@ -2701,6 +2508,7 @@ class SecureTransferApp {
 
         this.releaseMedia();
         document.getElementById('modal').style.display = 'none';
+        document.getElementById('modalBody').replaceChildren();
 
     }
 
@@ -2933,7 +2741,8 @@ SecureTransferApp.prototype.initializeVoiceControls = function() {
 };
 
 SecureTransferApp.prototype.startVoiceRecording = async function() {
-    if (this._clearSyncPending) return;
+    if (this._clearSyncPending || this._forgetting || this._bindingInvalid || !this.currentRoom || this.roomMode==='e2ee-v1' && !window.encryption.roomKey) return;
+    const recordingRoom=this.currentRoom,recordingInstance=this.roomInstance;
     if (!this.voiceSupported) {
         this.showNotification('当前浏览器不支持语音录制', 'warning');
         return;
@@ -2962,6 +2771,7 @@ SecureTransferApp.prototype.startVoiceRecording = async function() {
             }
             throw permissionError;
         }
+        if(this._forgetting || this.currentRoom!==recordingRoom || this.roomInstance!==recordingInstance){activeStream.getTracks().forEach(track=>track.stop());return;}
         this.voiceStream = activeStream;
 
         const options = {};
@@ -3792,6 +3602,11 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
     try {
         let blob = this.voiceCache ? this.voiceCache.get(fileInfo.filename) : null;
         let responseContentType = null; // 在外部定义变量
+        if(!blob && (this.roomMode==='e2ee-v1' || fileInfo.fileEnvelope)) {
+            const output=await this.streamFile(fileInfo,voiceRoom,'voice');
+            if(voiceRoom!==this.currentRoom || this._forgetting || !audioEl.isConnected){await this.releaseOutput(output);cleanup();return;}
+            blob=output.blob;this.voiceCache?.set(fileInfo.filename,blob);
+        }
         
         if (!blob) {
             const downloadUrl = this.getApiUrl('download.php') + `?room=${encodeURIComponent(this.currentRoom)}&file=${encodeURIComponent(fileInfo.filename)}`;
@@ -3874,7 +3689,6 @@ SecureTransferApp.prototype.playVoiceMessage = async function(button, audioEl, f
         console.log('=== 音频播放调试信息 ===');
         console.log('Original MIME type:', originalMimeType);
         console.log('Blob size:', blob.size);
-        console.log('FileInfo:', fileInfo);
         console.log('Response Content-Type:', responseContentType);
 
         // 使用智能格式检测获取最佳支持的格式
@@ -4145,6 +3959,23 @@ SecureTransferApp.prototype.updateEncryptionStatus = function() {
     }
 
     const encryption = window.encryption;
+    if (this.roomMode === 'e2ee-v1') {
+        const ready=!this._checkingKey && this.hasBoundKey();
+        encryptionBtn.classList.remove('enabled','disabled');
+        encryptionText.textContent=ready?'端到端加密':'已锁定';
+        encryptionBtn.disabled=false;encryptionBtn.title='端到端加密不可关闭';
+        encryptionBtn.classList.add(ready?'enabled':'disabled');
+        this.setKeyState(ready?'ready':'locked');
+        for(const id of ['sendBtn','fileInput','uploadArea','voiceRecordBtn']) {const node=document.getElementById(id);if(node)node.disabled=!ready || !!this._forgetting || !!this._clearSyncPending || id==='voiceRecordBtn' && !this.voiceSupported;}
+        const remember=document.getElementById('rememberKey');if(remember){remember.disabled=!ready;remember.checked=!!encryption.remembered;}
+        const unlock=document.getElementById('unlockRoomBtn');if(unlock)unlock.hidden=ready;
+        return;
+    }
+    this.setKeyState(this.currentRoom?'legacy':'locked',this.currentRoom?undefined:'请选择或创建房间');
+    for(const id of ['sendBtn','fileInput','uploadArea','voiceRecordBtn']) {const node=document.getElementById(id);if(node)node.disabled=!this.currentRoom || !!this._forgetting || !!this._clearSyncPending || id==='voiceRecordBtn' && !this.voiceSupported;}
+    const remember=document.getElementById('rememberKey');if(remember){remember.disabled=true;remember.checked=false;}
+    const unlock=document.getElementById('unlockRoomBtn');if(unlock)unlock.hidden=true;
+    if(!this.currentRoom){encryptionText.textContent='未进入';encryptionBtn.disabled=true;return;}
     const lockedIconMarkup = '<path d="M12,17A2,2 0 0,0 14,15C14,13.89 13.1,13 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10C4,8.89 4.9,8 6,8H7V6A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,3A3,3 0 0,0 9,6V8H15V6A3,3 0 0,0 12,3Z"/>';
     const unlockedIconMarkup = '<path d="M18,8A2,2 0 0,1 20,10V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V10A2,2 0 0,1 6,8H15V6A3,3 0 0,0 12,3A3,3 0 0,0 9,6H7A5,5 0 0,1 12,1A5,5 0 0,1 17,6V8H18M12,17A2,2 0 0,0 14,15A2,2 0 0,0 12,13A2,2 0 0,0 10,15A2,2 0 0,0 12,17Z"/>';
 
@@ -4223,6 +4054,14 @@ SecureTransferApp.prototype.syncEncryptionState = async function(serverState) {
     const encryption = window.encryption;
 
     const nextState = (serverState && typeof serverState === 'object') ? serverState : null;
+
+    // E2EE public state intentionally contains no key. Only activateRoom may bind one.
+    if (this.roomMode === 'e2ee-v1' || nextState?.mode === 'e2ee-v1') {
+        this.roomMode = 'e2ee-v1';
+        this.currentEncryption = {mode:'e2ee-v1',enabled:true,envelopeVersion:1};
+        this.updateEncryptionStatus();
+        return;
+    }
 
     const shouldEnable = !!(nextState && nextState.enabled && nextState.key);
 
@@ -4483,7 +4322,7 @@ SecureTransferApp.prototype.initializeClientSession = async function(options = {
 
 SecureTransferApp.prototype.registerClientPresence = async function(options = {}) {
 
-    if (!this.currentRoom || !this.clientId) {
+    if (this._forgetting || !this.currentRoom || !this.clientId) {
 
         return null;
 
@@ -4492,6 +4331,7 @@ SecureTransferApp.prototype.registerClientPresence = async function(options = {}
     const includeClients = options.includeClients !== false;
 
     const persistBaseline = options.persistBaseline !== false;
+    const presenceRoom=this.currentRoom,presenceInstance=this.roomInstance;
 
     try {
 
@@ -4507,7 +4347,8 @@ SecureTransferApp.prototype.registerClientPresence = async function(options = {}
 
                 client_id: this.clientId,
 
-                ua: navigator.userAgent || ''
+                ua: navigator.userAgent || '',
+                ...(this.roomMode === 'e2ee-v1' ? {mode:'e2ee-v1',envelopeVersion:1} : {})
 
             })
 
@@ -4515,13 +4356,14 @@ SecureTransferApp.prototype.registerClientPresence = async function(options = {}
 
         const payload = await res.json().catch(() => null);
 
-        if (!payload) {
+        if (!payload || this._forgetting || presenceRoom!==this.currentRoom || presenceInstance!==this.roomInstance) {
 
             return null;
 
         }
 
         if (!payload.success) {
+            if(this.roomMode==='e2ee-v1' && ['ROOM_MODE_MISMATCH','ROOM_NOT_FOUND','UNSUPPORTED_ENVELOPE_VERSION'].includes(payload.error))this.checkRoomBinding({mode:'invalid'});
 
             if (payload.error === 'FORCE_DISCONNECT') {
 
@@ -4534,6 +4376,7 @@ SecureTransferApp.prototype.registerClientPresence = async function(options = {}
         }
 
         const data = payload.data || {};
+        if(!this.checkRoomBinding(data))return null;
 
         if (data.encryption) {
 
@@ -4629,7 +4472,7 @@ SecureTransferApp.prototype.setupLifecycleHandlers = function() {
     };
 
     const startTimers = () => {
-        if (!this.currentRoom || document.hidden || navigator.onLine===false) return;
+        if (this._bindingInvalid || this._forgetting || !this.currentRoom || document.hidden || navigator.onLine===false) return;
         try { this.requestSync(); } catch (_) {}
         try { this.startClientHeartbeat(); } catch (_) {}
         try { this.refreshClientsPeriodically(); } catch (_) {}
@@ -4670,7 +4513,8 @@ SecureTransferApp.prototype.loadClients = async function() {
 
         const data = await res.json().catch(() => null);
 
-        if (!data || clientsRoom!==this.currentRoom) return;
+        if (!data || this._forgetting || clientsRoom!==this.currentRoom) return;
+        if(data.success && !this.checkRoomBinding(data.data))return;
 
 
 
@@ -4711,6 +4555,11 @@ SecureTransferApp.prototype.loadClients = async function() {
 
 
 SecureTransferApp.prototype.toggleE2EE = async function() {
+    if (this.roomMode === 'e2ee-v1') {
+        this.showNotification(window.encryption.roomKey ? '端到端加密不能切换为明文；密钥仅在本机管理' : '房间已锁定，请导入完整链接或口令邀请', 'info');
+        if (!window.encryption.roomKey) this.showUnlockDialog();
+        return;
+    }
 
     if (!this.currentRoom) {
 
@@ -5007,11 +4856,253 @@ SecureTransferApp.prototype.kickClient = async function(targetId) {
 
 
 
+// v1.4 room admission. Crypto and transfer primitives stay in their dedicated helpers.
+SecureTransferApp.prototype.hasBoundKey = function() {
+    const key=window.encryption;
+    return !this._bindingInvalid && !!key?.roomKey && key.mode==='e2ee-v1' && !!this.roomInstance &&
+        key.roomInstance===this.roomInstance && key.activeRoomId===this.currentRoom;
+};
+SecureTransferApp.prototype.validRoomId = function(room) {
+    return typeof room==='string' && /^(?:[a-zA-Z0-9]{3,12}|[a-zA-Z]+-[a-f0-9]{6}|[a-f0-9]{16})$/.test(room);
+};
+// An empty room has no verifier. With history, require an authenticated item
+// before enabling writes. One corrupt row must not invalidate the whole room.
+SecureTransferApp.prototype.verifyHistoryKey = async function(history) {
+    if(!history.length)return true;
+    for(const row of history) {
+        if(this._forgetting || !this.hasBoundKey())return false;
+        try {
+            if(row.type==='message')await window.encryption.decryptMessage(row.content);
+            else {
+                const info=typeof row.content==='string'?JSON.parse(row.content):row.content;
+                await window.CipheroomStream.openMetadata(info.fileEnvelope,window.encryption);
+            }
+            return true;
+        } catch(_) { /* Try another existing item, never send a test message. */ }
+    }
+    return false;
+};
+SecureTransferApp.prototype.setKeyState = function(state, detail) {
+    this.keyState = state;
+    const labels = {legacy:'旧版 · 服务器持有密钥',ready:'端到端加密 · 已就绪',locked:'端到端加密 · 已锁定',preparing:'正在加密准备',uploading:'正在上传密文',decrypting:'正在解密',error:'操作失败'};
+    const node = document.getElementById('keyState');
+    if (node) {node.dataset.state=state;node.textContent=detail || labels[state] || state;}
+};
+SecureTransferApp.prototype.bindKeyControls = function() {
+    document.getElementById('unlockRoomBtn')?.addEventListener('click',()=>this.showUnlockDialog());
+    document.getElementById('forgetRoomBtn')?.addEventListener('click',()=>this.forgetCurrentRoom().catch(error=>this.showNotification(error.message,'error')));
+    document.getElementById('createRoomBtn')?.addEventListener('click',()=>this.createNewRoom());
+    document.getElementById('rememberKey')?.addEventListener('change',async event=>{
+        try {await window.encryption.rememberKey(event.target.checked);this.updateEncryptionStatus();}
+        catch(error) {event.target.checked=!!window.encryption.remembered;this.showNotification(error.message,'error');}
+    });
+};
+SecureTransferApp.prototype.stopRoomActivity = function() {
+    this.stopPolling();
+    for (const name of ['clientHeartbeatTimer','clientsRefreshTimer','clientsTickerTimer']) {if(this[name])clearInterval(this[name]);this[name]=null;}
+};
+SecureTransferApp.prototype.parseRoomInput = function(value) {
+    const raw=String(value || '').trim();
+    if (!raw) throw new Error('请输入房间号或完整邀请链接');
+    let input=raw;
+    if (this.validRoomId(raw)) {
+        const url=new URL(window.location.href);url.search='';url.hash='';url.searchParams.set('room',raw);input=url.href;
+    } else if(raw.startsWith('#key=') && this.currentRoom) {
+        const url=new URL(window.location.href);url.search='';url.searchParams.set('room',this.currentRoom);url.hash=raw;input=url.href;
+    }
+    const invitation=window.encryption.readInvitation(input);
+    if (!this.validRoomId(invitation.roomId))throw new Error('房间号格式无效');
+    return invitation;
+};
+SecureTransferApp.prototype.probeRoom = async function(room) {
+    const response=await fetch(this.getApiUrl('room-info.php')+'?room='+encodeURIComponent(room),{cache:'no-store'});
+    const result=await response.json();
+    if(!response.ok || !result.success)throw new Error(result.error || '无法查询房间');
+    return result.data;
+};
+SecureTransferApp.prototype.checkRoomBinding = function(data) {
+    if(this._bindingInvalid)return false;
+    if(!this.roomMode)return true;
+    const changed=data?.mode && data.mode!==this.roomMode || this.roomMode==='e2ee-v1' &&
+        (data?.room_instance!==this.roomInstance || data.envelopeVersion!==1 || data.encryption?.mode!=='e2ee-v1');
+    if(!changed)return true;
+    this._bindingInvalid=true;this.stopRoomActivity();window.encryption.clearKey();
+    this._historyGeneration=(this._historyGeneration||0)+1;
+    for(const task of this.transfers || [])if(task.room===this.currentRoom && ['preparing','uploading','waiting'].includes(task.state)) {
+        task.state='paused';task.controller?.abort();task.xhr?.abort();
+    }
+    for(const job of this._downloads || [])job.controller.abort();
+    this.releaseMedia();this.clearHistoryDisplay();this.roomMode='e2ee-v1';this.updateEncryptionStatus();
+    this.setSyncStatus('房间已变化，请重新进入并解锁');return false;
+};
+SecureTransferApp.prototype.applyRoomData = async function(data) {
+    if(data.room!==this.currentRoom || data.mode!==this.roomMode || (data.room_instance || null)!==this.roomInstance || this.roomMode==='e2ee-v1' && data.envelopeVersion!==1)throw new Error('房间实例已变化，请重新打开邀请');
+    await this.syncEncryptionState(data.encryption);
+    if(data.client && typeof data.client.baseline_id==='number')this.updateClientBaseline(data.client.baseline_id,{persist:true,clientId:this.clientId});
+    if(Array.isArray(data.clients))this.renderClients(data.clients);
+};
+SecureTransferApp.prototype.finishRoomEntry = async function(data) {
+    this._bindingInvalid=false;
+    this._checkingKey=this.roomMode==='e2ee-v1' && this.hasBoundKey() && !!data.latest_message_id;
+    this.clientJoinBaseline=0;
+    await this.applyRoomData(data);
+    this.lastMessageId=0;this.lastClearId=null;
+    this._historyGeneration=(this._historyGeneration||0)+1;
+    this._ownMessageIds=new Set();this._pendingStorageBlocked=false;this.messageUncertain=null;
+    this.clearHistoryDisplay();this.updateRoomInfo();this.updateEncryptionStatus();
+    this.updateURL();
+    // Locked peers may read public presence and opaque history, but not pending plaintext.
+    if(!this._checkingKey && (this.roomMode!=='e2ee-v1' || this.hasBoundKey()))await this.restorePendingMessage();
+    await this.loadHistory(true);
+    if(this._bindingInvalid)return;
+    this.startPolling();this.startClientHeartbeat();this.refreshClientsPeriodically();this.loadClients();
+};
+SecureTransferApp.prototype.enterInvitation = async function(value) {
+    if(this._roomEntryBusy || this._forgetting)return;
+    this._roomEntryBusy=true;
+    let switching=false;
+    try {
+        const invitation=this.parseRoomInput(value);
+        const info=await this.probeRoom(invitation.roomId);
+        if(!info.exists) {
+            this.showModal('房间不存在','<p>没有找到这个房间。不会自动创建或生成新密钥。</p><button id="confirmCreateRoom" class="btn btn-primary" type="button">创建这个加密房间</button>');
+            document.getElementById('confirmCreateRoom')?.addEventListener('click',()=>{this.closeModal();this.createNewRoom(invitation.roomId);});
+            return false;
+        }
+        const mode=info.mode || 'legacy',instance=info.room_instance || null;
+        if(mode==='e2ee-v1' && (info.envelopeVersion!==1 || !/^[a-f0-9]{32}$/.test(instance)))throw new Error('房间加密版本无效');
+        const mismatch=invitation.instance && invitation.instance!==instance;
+        if(mode!=='e2ee-v1' && (mode!=='legacy' || invitation.kind!=='address'))throw new Error('邀请与房间模式不匹配');
+        switching=true;this.stopRoomActivity();
+        if(this._historyPromise)await this._historyPromise;
+        this.releaseMedia();
+        this.clearHistoryDisplay();
+        this.currentRoom=invitation.roomId;this.roomMode=mode;this.roomInstance=instance;
+        this.clientId=this.getOrCreateClientId();
+        this.pendingInvitation=invitation.kind==='password' && !mismatch ? invitation : null;
+        // Even invalid credentials bind only the public instance; never reuse an old instance key.
+        const data=await this.requestJSON(this.getApiUrl('join-room.php'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:this.currentRoom,client_id:this.clientId,ua:navigator.userAgent || '',mode,...(mode==='e2ee-v1'?{envelopeVersion:1}:{})})});
+        if(data.room!==this.currentRoom || data.mode!==mode || (data.room_instance || null)!==instance)throw new Error('房间已变化，请重新进入');
+        await window.encryption.activateRoom(this.currentRoom,instance,{mode,...(!mismatch && invitation.key ? {key:invitation.key} : {})});
+        if(mismatch || this.pendingInvitation) {
+            window.encryption.clearKey();
+        }
+        if(mismatch) {
+            this.pendingInvitation=null;
+            this.showNotification('邀请与当前房间实例不匹配，请向分享者索取新链接','error');
+        }
+        await this.finishRoomEntry(data);
+        if(this.pendingInvitation)this.showUnlockDialog();
+        return true;
+    } catch(error) {
+        if(switching){this.stopRoomActivity();this._bindingInvalid=true;window.encryption.clearKey();this.currentRoom=null;this.roomMode=null;this.roomInstance=null;this.clientId=null;this.pendingInvitation=null;this.updateEncryptionStatus();}
+        throw error;
+    } finally {this._roomEntryBusy=false;}
+};
+SecureTransferApp.prototype.createExplicitRoom = async function(requestedRoom) {
+    if(this._roomEntryBusy || this._forgetting)return;
+    this._roomEntryBusy=true;
+    try {
+        const journalKey='cipheroom-pending-create-v1';
+        let pending=JSON.parse(sessionStorage.getItem(journalKey) || 'null');
+        if(pending && requestedRoom && requestedRoom!==pending.room)throw new Error('上次建房结果未决，请先重试原房间');
+        if(!pending) {
+            const room=requestedRoom || Array.from(window.crypto.getRandomValues(new Uint8Array(8)),b=>b.toString(16).padStart(2,'0')).join('');
+            if(!this.validRoomId(room))throw new Error('房间号格式无效');
+            const clientKey='clientId-'+room;
+            let client=localStorage.getItem(clientKey);
+            if(!client){client=this.requestId();localStorage.setItem(clientKey,client);}
+            pending={room,key:await window.encryption.generateLocalKey(),request_id:this.requestId(),client_id:client};
+            sessionStorage.setItem(journalKey,JSON.stringify(pending));
+            if(sessionStorage.getItem(journalKey)!==JSON.stringify(pending))throw new Error('本机无法保存密钥，尚未创建房间');
+        }
+        // Stable identity and secret are durable BEFORE the only create request.
+        const data=await this.requestJSON(this.getApiUrl('create-room.php'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:pending.room,client_id:pending.client_id,request_id:pending.request_id,ua:navigator.userAgent || '',mode:'e2ee-v1',envelopeVersion:1})});
+        if(data.room!==pending.room || data.mode!=='e2ee-v1' || data.envelopeVersion!==1 || !/^[a-f0-9]{32}$/.test(data.room_instance))throw new Error('建房回执不匹配，已保留原密钥以便重试');
+        this.stopRoomActivity();if(this._historyPromise)await this._historyPromise;this.releaseMedia();
+        await window.encryption.activateRoom(pending.room,data.room_instance,{mode:'e2ee-v1',key:pending.key});
+        this.currentRoom=pending.room;this.roomMode='e2ee-v1';this.roomInstance=data.room_instance;this.clientId=pending.client_id;this.pendingInvitation=null;
+        sessionStorage.removeItem(journalKey);
+        await this.finishRoomEntry(data);
+        this.showNotification('已创建端到端加密房间，请分享完整链接','success');
+    } finally {this._roomEntryBusy=false;}
+};
+SecureTransferApp.prototype.forgetCurrentRoom = async function() {
+    if(this._forgetting || this._roomEntryBusy || this._clearSyncPending || !this.currentRoom)return;
+    if(!confirm('忘记此房间的本机密钥和传输任务并退出？服务器记录不变，已下载的文件不会删除。'))return;
+    const room=this.currentRoom,instance=this.roomInstance,client=this.clientId;
+    const belongs=task=>task.room===room && (!task.roomInstance || task.roomInstance===instance);
+    this._forgetting=true;this.stopRoomActivity();this._historyGeneration=(this._historyGeneration||0)+1;
+    this.updateEncryptionStatus();
+    try {
+        this.voiceSendOnStop=false;
+        if(this.voiceRecorder?.state==='recording')this.cancelVoiceRecording();
+        for(const track of this.voiceStream?.getTracks() || [])track.stop();
+        this.voiceChunks=[];this.voiceStream=null;
+        const tasks=(this.transfers || []).filter(belongs);
+        for(const task of tasks){task.state='cancelled';task.controller?.abort();task.xhr?.abort();}
+        const downloads=[...(this._downloads || [])].filter(job=>job.room===room);
+        for(const job of downloads)job.controller.abort();
+        await Promise.allSettled([this._queuePromise,this._historyPromise,...tasks.map(t=>t.preparing),...downloads.map(job=>job.done)]);
+        this.stopRoomActivity();this.releaseMedia();
+        const cleanup=[];
+        for(const output of this._streamOutputs || [])if(output.room===room)cleanup.push(this.releaseOutput(output));
+        for(const task of tasks){
+            task.finish?.({success:false,error:'已退出房间'});task.finish=null;
+            cleanup.push(this.saveTransfer(task,true),this.discardPreparation(task));task.file=null;task.payload=null;task.options={};
+        }
+        this.transfers=(this.transfers || []).filter(t=>!belongs(t));this.renderTransfers();
+        // cleanup({forget:true}) is origin-wide. Remove only this room's IDs and output leases.
+        const results=await Promise.allSettled(cleanup);
+        this.messageUncertain=null;this.pendingInvitation=null;this._pendingStorageBlocked=false;this._checkingKey=false;
+        this._ownMessageIds?.clear();this.voiceCache?.clear();this.messageStatus('');
+        for(const id of ['messageInput','roomIdInput','fileInput']){const el=document.getElementById(id);if(el)el.value='';}
+        this.closeModal();this.clearHistoryDisplay();this.renderClients([]);this.hideNewMsgToast();
+        this.currentRoom=null;this.clientId=null;this.roomInstance=null;this.roomMode=null;this.currentEncryption={enabled:false,key:null};
+        this.lastMessageId=0;this.lastClearId=null;
+        window.history.replaceState({},'',window.location.pathname+'?room='+encodeURIComponent(room));
+        const localErrors=[];
+        try {localStorage.removeItem(this.pendingMessageKey(room,client,instance));}catch(error){localErrors.push(error);}
+        try {if(JSON.parse(sessionStorage.getItem('cipheroom-pending-create-v1') || 'null')?.room===room)sessionStorage.removeItem('cipheroom-pending-create-v1');}catch(error){localErrors.push(error);}
+        try {await window.encryption.forgetRoom(room,instance);}catch(error){localErrors.push(error);}
+        this.updateEncryptionStatus();this.setSyncStatus('已退出，请输入房间号或邀请链接');
+        if(localErrors.length || results.some(r=>r.status==='rejected' || r.value===false))throw new Error('已退出，但本地清理未完成，请检查存储权限');
+        this.showNotification('已忘记此房间，服务器记录未删除','success');
+    } finally {this._forgetting=false;}
+};
+
+SecureTransferApp.prototype.showUnlockDialog = function() {
+    this.showModal('解锁房间','<p>粘贴完整链接或口令邀请。凭据仅在本机处理。</p><label for="unlockLink">完整邀请链接</label><textarea id="unlockLink" rows="3" autocomplete="off" spellcheck="false"></textarea><label for="unlockPassword">邀请口令（仅口令邀请需要）</label><input id="unlockPassword" type="password" autocomplete="off" minlength="8" maxlength="256"><p id="unlockError" role="status"></p><button id="unlockSubmit" class="btn btn-primary" type="button">解锁</button>');
+    const input=document.getElementById('unlockLink');if(!input)return;
+    if(this.pendingInvitation)input.value=window.location.origin+window.location.pathname+'?room='+encodeURIComponent(this.currentRoom)+'#invite='+this.pendingInvitation.token;
+    document.getElementById('unlockSubmit').addEventListener('click',async()=>{
+        const errorNode=document.getElementById('unlockError');
+        if(this._roomEntryBusy || this._forgetting)return;
+        this._roomEntryBusy=true;
+        try {
+            const invitation=this.parseRoomInput(input.value);
+            const probe=await this.probeRoom(invitation.roomId);
+            if(!probe.exists || invitation.roomId!==this.currentRoom || probe.room_instance!==this.roomInstance || invitation.instance && invitation.instance!==this.roomInstance)throw new Error('邀请与当前房间不匹配');
+            let key=invitation.key;
+            if(invitation.kind==='password')key=await window.encryption.unlockInvitation(invitation.token,document.getElementById('unlockPassword').value,{roomId:this.currentRoom,roomInstance:this.roomInstance});
+            if(!key)throw new Error('地址不包含密钥，请索取完整链接');
+            if(this._historyPromise)await this._historyPromise;
+            if(!input.isConnected || this._bindingInvalid)throw new Error('房间已变化，请重新进入');
+            await window.encryption.activateRoom(this.currentRoom,this.roomInstance,{mode:'e2ee-v1',key});
+            this._checkingKey=true;this.lastMessageId=0;this.clearHistoryDisplay();await this.loadHistory(true);
+            if(!this.hasBoundKey() || this._checkingKey)throw new Error('未能验证邀请，请检查网络和密钥');
+            this.pendingInvitation=null;this.updateURL();this.closeModal();this.updateEncryptionStatus();
+        } catch(error) {errorNode.textContent='未解锁：'+error.message;this.setKeyState('locked');}
+        finally {this._roomEntryBusy=false;}
+    });
+};
+
 SecureTransferApp.prototype.updateURL = function() {
 
     if (!this.currentRoom) return;
 
     const url = new URL(window.location.href);
+    url.search='';url.hash='';
     url.searchParams.set('room', this.currentRoom);
     window.history.replaceState({}, '', url);
 
@@ -5053,7 +5144,16 @@ SecureTransferApp.prototype.updateRoomBadge = function() {
 
 
 
-SecureTransferApp.prototype.copyRoomLink = function() {
+SecureTransferApp.prototype.shareLink = async function(kind='full',opts={}) {
+    if(!this.currentRoom || this._forgetting || this._roomEntryBusy)throw new Error('房间尚未就绪');
+    if(this.roomMode!=='e2ee-v1')kind='address';
+    const room=this.currentRoom,instance=this.roomInstance;
+    const link=await window.encryption.makeShareLink(kind,opts);
+    if(room!==this.currentRoom || instance!==this.roomInstance || this._forgetting)throw new Error('房间已切换');
+    return link;
+};
+
+SecureTransferApp.prototype.copyRoomLink = async function(link) {
 
     if (!this.currentRoom) {
 
@@ -5063,9 +5163,11 @@ SecureTransferApp.prototype.copyRoomLink = function() {
 
     }
 
-    const link = `${window.location.origin}${window.location.pathname}?room=${this.currentRoom}`;
-
-    this.copyTextToClipboard(link);
+    try {
+        const canonical=link || await this.shareLink();
+        const ok=await this.copyToClipboard(canonical);
+        this.showNotification(ok?'房间链接已复制':'复制失败，请在分享窗口手动复制',ok?'success':'error');
+    } catch(error) {this.showNotification(error.message,'error');}
 
 };
 
@@ -5073,174 +5175,15 @@ SecureTransferApp.prototype.copyRoomLink = function() {
 
 SecureTransferApp.prototype.joinOrCreateRoom = async function() {
     if (!this.guardRoomChange()) return;
-
-    const input = document.getElementById('roomIdInput');
-
-    const rawValue = (input && input.value || '').trim();
-
-
-
-    if (!rawValue) {
-
-        return this.createNewRoom();
-
-    }
-
-
-
-    try {
-
-        if (rawValue.includes('room=')) {
-
-            const url = new URL(rawValue.startsWith('http') ? rawValue : `${window.location.origin}/${rawValue}`);
-
-        }
-
-
-
-        const roomId = rawValue;
-
-        if (!/^\d{6}$/.test(roomId) &&
-
-            !/^[a-zA-Z0-9]{3,12}$/.test(roomId) &&
-
-            !/^[a-zA-Z]+-[a-f0-9]{6}$/.test(roomId) &&
-
-            !/^[a-f0-9]{16}$/.test(roomId)) {
-
-            this.showNotification('房间号格式无效：支持 6 位数字或 3-12 位字母数字', 'error');
-
-            return;
-
-        }
-
-
-
-        this.stopPolling();
-
-        this.currentRoom = roomId;
-
-        this.lastMessageId = 0;
-
-        this.lastClearId = null;
-        
-        // 清空自己消息ID记录
-        if (this._ownMessageIds) {
-            this._ownMessageIds.clear();
-        }
-
-        if (this.voiceCache) {
-
-            this.voiceCache.clear();
-
-        }
-
-
-
-        this.clearLocalEncryption();
-
-        await window.encryption.initializeRoom(roomId);
-
-        await this.initializeClientSession();
-
-        this.updateURL();
-
-        this.updateRoomInfo();
-
-        this.clearHistoryDisplay();
-
-        await this.loadHistory(true);
-
-        this.startPolling();
-
-        this.startClientHeartbeat();
-
-        this.refreshClientsPeriodically();
-
-        this.loadClients();
-
-
-
-        this.showNotification(`已进入房间 ${roomId}`, 'success');
-
-    } catch (error) {
-
-        console.error('加入房间失败:', error);
-
-        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
-
-    }
-
+    const raw=(document.getElementById('roomIdInput')?.value || '').trim();
+    try {return raw ? await this.enterInvitation(raw) : await this.createExplicitRoom();}
+    catch(error) {this.setKeyState('error',error.message);this.showNotification(error.message,'error');}
 };
 
-
-
-SecureTransferApp.prototype.createNewRoom = async function() {
+SecureTransferApp.prototype.createNewRoom = async function(room) {
     if (!this.guardRoomChange()) return;
-
-    try {
-
-        this.stopPolling();
-
-
-
-        const roomId = Math.floor(100000 + Math.random() * 900000).toString();
-
-        this.currentRoom = roomId;
-
-        this.lastMessageId = 0;
-        
-        // 清空自己消息ID记录
-        if (this._ownMessageIds) {
-            this._ownMessageIds.clear();
-        }
-
-        this.lastClearId = null;
-
-        if (this.voiceCache) {
-
-            this.voiceCache.clear();
-
-        }
-
-
-
-        this.clearLocalEncryption();
-
-        await window.encryption.initializeRoom(roomId);
-
-        await this.initializeClientSession();
-
-        this.updateURL();
-
-        this.updateRoomInfo();
-
-
-
-        this.clearHistoryDisplay();
-
-        await this.loadHistory(true);
-
-        this.startPolling();
-
-        this.startClientHeartbeat();
-
-        this.refreshClientsPeriodically();
-
-        this.loadClients();
-
-
-
-        this.showNotification(`已创建新房间 ${roomId}`, 'success');
-
-    } catch (error) {
-
-        console.error('创建房间失败:', error);
-
-        this.showNotification('操作失败: ' + (error && error.message ? error.message : String(error)), 'error');
-
-    }
-
+    try {return await this.createExplicitRoom(room);}
+    catch(error) {this.setKeyState('error',error.message);this.showNotification(error.message,'error');}
 };
 
 

@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="light dark">
   <title>密链 Cipheroom · 临时传输工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23865332'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h14' stroke='%23fffaf1' stroke-width='2'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="assets/cipheroom-20261230-v7/ui.css">
+  <link rel="stylesheet" href="ui.css">
 </head>
 <body class="workspace">
   <a class="skip-link" href="#messageInput">跳到输入区</a>
@@ -22,7 +22,7 @@
         <div class="header-actions">
           <div class="room-key">
             <label for="roomIdInput">房间</label>
-            <input id="roomIdInput" name="room" type="text" placeholder="房间号…" maxlength="20" autocomplete="off" spellcheck="false" aria-label="当前房间">
+            <input id="roomIdInput" name="room" type="text" placeholder="房间号或邀请链接…" maxlength="8192" autocomplete="off" spellcheck="false" aria-label="当前房间或完整邀请链接">
           </div>
           <span id="currentRoomBadge" style="display:none"></span>
           <button id="joinRoomBtn" class="btn btn-quiet" type="button">进入</button>
@@ -35,6 +35,9 @@
             <button id="moreMenuBtn" class="btn btn-quiet" type="button" aria-expanded="false" aria-controls="moreMenu">更多</button>
             <div id="moreMenu" class="more-menu" style="display:none" aria-label="更多操作">
               <p class="menu-label">外观与房间</p>
+              <button id="createRoomBtn" class="more-item" type="button">新建加密房间</button>
+              <button id="unlockRoomBtn" class="more-item" type="button" hidden>导入邀请并解锁</button>
+              <button id="forgetRoomBtn" class="more-item danger" type="button">忘记此房间并退出</button>
               <button id="themeToggle" class="more-item" type="button"><svg class="icon theme-light" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg><svg class="icon theme-dark" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M20 15a9 9 0 0 1-11-11A9 9 0 1 0 20 15Z"/></svg>切换主题</button>
               <button id="systemThemeBtn" class="more-item" type="button">跟随系统外观：已启用</button>
               <button id="refreshBtn" class="more-item" type="button">刷新传输记录</button>
@@ -85,15 +88,22 @@
         <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>放入内容<small>文件、文字或语音</small></p></div><div><span>02</span><p>分享房间<small>把顶栏链接发给另一台设备</small></p></div><div><span>03</span><p>打开取走<small>进入同一房间，复制或下载</small></p></div></section>
         <section class="clients-panel" aria-labelledby="clientsTitle"><h3 id="clientsTitle">在线设备</h3><div id="clientsList" class="clients-list">正在查找设备…</div></section>
         <details id="roomDetails" class="room-details"><summary>房间用量与存放期限</summary><dl class="stats"><div><dt>文字</dt><dd><span id="messageCount">0</span> 条</dd></div><div><dt>文件</dt><dd><span id="fileCount">0</span> 个</dd></div><div><dt>总大小</dt><dd id="totalSize">0 B</dd></div></dl><section class="retention-info" aria-label="存放期限"><p id="retentionRule">正在读取存放期限…</p><p id="retentionExpiry" aria-live="polite"></p><p>打开房间及后续活动会延后预计到期时间。达到无活动期限后，内容等待后续请求触发清理，不保证到秒删除。重要内容请及时保存。</p><button id="refreshRetentionBtn" class="btn btn-quiet" type="button">更新期限</button></section><div id="infoBanner" class="info-banner"><p>清空房间会移除所有设备的文字、文件和语音；不会删除已经下载到设备的文件。</p><button id="dismissBanner" class="btn btn-quiet" type="button">知道了</button></div></details>
-        <p class="sidebar-footnote">仅向你信任的人分享房间链接。<br>加密状态可在输入区查看和切换。</p>
+        <section class="room-credentials" aria-label="本机密钥">
+          <p id="keyState" role="status">正在确认房间…</p>
+          <label class="remember-control"><input id="rememberKey" type="checkbox" disabled> 在此设备记住密钥</label>
+          <p class="sidebar-footnote">默认仅本次会话保存。完整链接包含密钥，请只发给可信的人。已下载的文件无法收回。</p>
+        </section>
       </div>
     </main>
   </div>
   <button id="toolsScrim" class="tools-scrim" type="button" tabindex="-1" aria-label="关闭房间工具" hidden></button>
   <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" style="display:none"><div class="modal-content" tabindex="-1"><div class="modal-header"><h2 id="modalTitle">提示</h2><button id="modalClose" class="btn btn-quiet" type="button">关闭</button></div><div id="modalBody" class="modal-body"></div></div></div>
+  <script src="vendor/libsodium-0.9.0.js"></script>
+  <script src="vendor/libsodium-wrappers-0.9.0.js"></script>
+  <script src="stream-crypto.js"></script>
   <script src="crypto.js"></script>
-  <script src="assets/cipheroom-20261230-v7/app.js"></script>
-  <script src="assets/cipheroom-20261230-v7/qrcode.js"></script>
-  <script src="assets/cipheroom-20261230-v7/workspace-ui.js"></script>
+  <script src="app.js"></script>
+  <script src="qrcode.js"></script>
+  <script src="workspace-ui.js"></script>
 </body>
 </html>
