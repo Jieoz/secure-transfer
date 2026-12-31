@@ -4,29 +4,68 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#f4f0e8">
+  <meta name="referrer" content="no-referrer">
+  <noscript><meta http-equiv="refresh" content="0; url=api/basic.php"></noscript>
+  <script>
+    // ES5 only. Don't fetch the full runtime on devices using the other views.
+    (function (w, d) {
+      var here = w.location, query = here.search;
+      var lite = !!(w.XMLHttpRequest && w.JSON && w.FormData && d.addEventListener);
+      var full = lite && w.fetch && w.Promise && w.Promise.allSettled && w.URL && w.URLSearchParams &&
+        w.crypto && w.crypto.subtle && w.TextEncoder && w.TextDecoder &&
+        w.AbortController && w.ResizeObserver && w.Blob && w.Blob.prototype.arrayBuffer &&
+        w.Element && w.Element.prototype.replaceChildren && w.CSS && w.CSS.supports && w.CSS.supports('display', 'grid');
+      if (full) {
+        d.documentElement.className = 'full-view';
+        return;
+      }
+      // Never pass fragments or arbitrary query strings to a different UI.
+      if (here.hash || /[?&]view=full(?:&|$)/.test(query)) return;
+      var room = /^\?room=([a-zA-Z0-9]{3,12})$/.exec(query);
+      here.replace((lite ? 'lite.html' : 'api/basic.php') + (room ? '?room=' + room[1] : ''));
+    }(window, document));
+  </script>
+  <style>
+    #app, .full-view #viewFallback { display: none; }
+    .full-view #app { display: grid; }
+    #viewFallback { max-width: 32em; margin: auto; padding: 1em; }
+    #viewFallback p { margin: 1em 0; }
+    #viewFallback a { display: inline-block; padding: .8em .5em; }
+  </style>
   <meta name="color-scheme" content="light dark">
   <title>密链 Cipheroom · 临时传输工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23865332'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h14' stroke='%23fffaf1' stroke-width='2'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="assets/cipheroom-20261230-v8/ui.css">
+  <link rel="stylesheet" href="assets/cipheroom-20261231-v9/ui.css">
+  <link rel="stylesheet" href="assets/cipheroom-20261231-v9/pairing.css">
 </head>
 <body class="workspace">
-  <a class="skip-link" href="#messageInput">跳到输入区</a>
+  <main id="viewFallback">
+    <h1>密链 Cipheroom</h1>
+    <noscript><p>未启用脚本，请打开<a href="api/basic.php">基础版</a>并输入号码。</p></noscript>
+    <p>此浏览器暂不支持完整版。加密邀请请使用支持端到端加密的现代浏览器，通过 HTTPS 打开原链接。</p>
+    <p>轻量版和基础版可用兼容房或取件码，内容未加密，服务器可读。请勿发送敏感内容。</p>
+    <nav aria-label="切换版本"><a href="./?view=full">完整版</a><a href="lite.html">轻量版</a><a href="api/basic.php">基础版</a></nav>
+  </main>
   <div id="app">
     <header class="header">
+      <a class="skip-link" href="#messageInput">跳到输入区</a>
       <div class="header-content">
         <div class="brand" aria-label="密链 Cipheroom">
           <span class="brand-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h10m-3-3 3 3-3 3M20 17H10m3-3-3 3 3 3M5 13v5h2M19 11V6h-2"/></svg></span>
           <h1>密链 <span translate="no">Cipheroom</span></h1>
-          <span class="brand-caption">临时传输工作台</span>
+        </div>
+        <div id="currentRoomBadge" class="current-room" aria-live="polite">
+          <span id="roomLabel">房间号</span><strong id="spokenRoom" dir="ltr" translate="no">—</strong>
         </div>
         <div class="header-actions">
           <div class="room-key">
-            <label for="roomIdInput">房间</label>
-            <input id="roomIdInput" name="room" type="text" placeholder="房间号或邀请链接…" maxlength="8192" autocomplete="off" spellcheck="false" aria-label="当前房间或完整邀请链接">
+            <label class="sr-only" for="roomIdInput">房间号、取件码或完整邀请链接</label>
+            <input id="roomIdInput" name="room" type="text" inputmode="numeric" enterkeyhint="go" placeholder="输入号码…" maxlength="8192" autocomplete="off" autocapitalize="none" spellcheck="false" dir="ltr" aria-describedby="roomInputHint">
+            <button id="roomKeyboardBtn" type="button" aria-label="切换到字母键盘" title="切换到字母键盘">ABC</button>
           </div>
-          <span id="currentRoomBadge" style="display:none"></span>
-          <button id="joinRoomBtn" class="btn btn-quiet" type="button">进入</button>
-          <button id="copyRoomBtn" class="btn btn-primary" type="button">复制链接</button>
+          <span id="roomInputHint" class="sr-only">可输入 3 至 12 位数字或字母，也可以粘贴邀请链接。号码未使用时可选择新建房间。</span>
+          <button id="joinRoomBtn" class="btn btn-primary" type="button">进入</button>
+          <button id="copyRoomBtn" class="btn btn-secondary" type="button">复制链接</button>
         </div>
         <div class="header-tools">
           <button id="shareRoomBtn" class="btn btn-quiet" type="button">分享房间</button>
@@ -36,6 +75,7 @@
             <div id="moreMenu" class="more-menu" style="display:none" aria-label="更多操作">
               <p class="menu-label">外观与房间</p>
               <button id="createRoomBtn" class="more-item" type="button">新建加密房间</button>
+              <button id="customRoomBtn" class="more-item" type="button">自选房间号</button>
               <button id="unlockRoomBtn" class="more-item" type="button" hidden>导入邀请并解锁</button>
               <button id="forgetRoomBtn" class="more-item danger" type="button">忘记此房间并退出</button>
               <button id="themeToggle" class="more-item" type="button"><svg class="icon theme-light" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg><svg class="icon theme-dark" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M20 15a9 9 0 0 1-11-11A9 9 0 1 0 20 15Z"/></svg>切换主题</button>
@@ -43,6 +83,7 @@
               <button id="refreshBtn" class="more-item" type="button">刷新传输记录</button>
               <button id="clearRoomBtn" class="more-item danger" type="button" aria-describedby="clearScope">清空房间</button>
               <p id="clearScope" class="menu-note">清空所有设备的文字、文件和语音；不会删除已下载的文件。</p>
+              <nav class="version-links" aria-label="选择版本"><a href="./?view=full">完整版</a><a href="lite.html">轻量版</a><a href="api/basic.php">基础版</a></nav>
             </div>
           </div>
         </div>
@@ -51,16 +92,22 @@
     <main class="main" aria-label="临时传输工作台">
       <section id="historyPanel" class="history-panel" aria-labelledby="historyTitle">
         <div class="history-header">
-          <div><h2 id="historyTitle">传输记录</h2><span class="workspace-caption">放入内容，在另一台设备取走</span><span id="syncStatus" class="sync-state" role="status" aria-live="polite">正在同步…</span></div>
-          <button id="roomExpiryBtn" class="btn btn-quiet room-note" type="button" aria-controls="roomDetails"><span id="roomExpiryText">查看存放期限</span></button>
+          <div><h2 id="historyTitle">传输记录</h2><span id="syncStatus" class="sync-state" role="status" aria-live="polite">正在同步…</span></div>
+          <nav class="room-actions" aria-label="传输方式与期限">
+            <button id="newCompatBtn" class="btn btn-quiet" type="button" title="另建一个服务器可读的房间，请勿传敏感内容">新建兼容房<small>服务器可读</small></button>
+            <button id="dropBtn" class="btn btn-secondary" type="button">临时投递</button>
+            <button id="roomExpiryBtn" class="btn btn-quiet room-note" type="button" aria-controls="roomDetails"><span id="roomExpiryText">查看存放期限</span><span class="short-expiry">期限</span></button>
+          </nav>
         </div>
+        <p id="compatNotice" class="compat-notice" hidden>兼容房 · 服务器可读，请勿发送敏感内容。</p>
+        <div id="pairPanel" role="region" aria-label="设备配对" aria-live="polite" hidden></div>
         <div class="history-stage">
           <div id="historyList" class="history-list" role="log" aria-label="房间传输记录" aria-live="polite" tabindex="0"></div>
           <div id="emptyGuide" class="empty-guide">
-            <span class="eyebrow">这个房间还没有内容</span>
-            <h3>先邀请，再发送。</h3>
-            <p>等另一台设备进入同一房间后，<br class="desktop-break">再发送文字、文件或语音。</p>
-            <div class="empty-actions"><button class="btn btn-primary" type="button" data-add-files>选择文件</button><button class="btn btn-secondary" type="button" data-copy-room>复制房间链接</button></div>
+            <span class="eyebrow" id="guideStatus">正在准备房间…</span>
+            <h3 id="guideTitle">先邀请，再发送。</h3>
+            <p id="guideText">在另一台设备上输入上方房间号。<br>确认对方已加入，再发送文字、文件或语音。</p>
+            <div class="empty-actions"><button class="btn btn-primary" type="button" data-add-files>选择文件</button><button class="btn btn-secondary" type="button" data-copy-room>复制房间链接</button><button id="guideUnlock" class="btn btn-primary" type="button" hidden>导入邀请</button></div>
             <span class="empty-footnote">单文件上限 500 MiB，含加密开销</span>
           </div>
           <button id="scrollLatestBtn" class="scroll-bottom-btn" type="button" hidden>↓ 回到最新</button>
@@ -85,25 +132,37 @@
       </section>
       <div id="roomTools" class="sidebar" role="complementary" aria-labelledby="toolsTitle">
         <div class="sidebar-heading"><h2 id="toolsTitle">房间工具</h2><button id="closeToolsBtn" class="btn btn-quiet mobile-tools" type="button">关闭</button></div>
-        <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>分享房间<small>把邀请发给另一台设备</small></p></div><div><span>02</span><p>确认加入<small>新设备从加入时开始接收</small></p></div><div><span>03</span><p>发送内容<small>在另一端复制、下载或收听</small></p></div></section>
+        <section class="transfer-steps" aria-label="如何传输"><div><span>01</span><p>输入房间号<small>可自选 3–12 位数字或字母，也可粘贴邀请链接</small></p></div><div><span>02</span><p>等对方加入再发送<small>新设备仅接收加入后的内容</small></p></div><div><span>03</span><p>对方不在线？<small>用临时投递发单个文件，凭取件码稍后下载。服务器可读。</small></p></div></section>
         <section class="clients-panel" aria-labelledby="clientsTitle"><h3 id="clientsTitle">在线设备</h3><div id="clientsList" class="clients-list">正在查找设备…</div></section>
         <details id="roomDetails" class="room-details"><summary>房间用量与存放期限</summary><dl class="stats"><div><dt>文字</dt><dd><span id="messageCount">0</span> 条</dd></div><div><dt>文件</dt><dd><span id="fileCount">0</span> 个</dd></div><div><dt>总大小</dt><dd id="totalSize">0 B</dd></div></dl><section class="retention-info" aria-label="存放期限"><p id="retentionRule">正在读取存放期限…</p><p id="retentionExpiry" aria-live="polite"></p><p>打开房间及后续活动会延后预计到期时间。达到无活动期限后，内容等待后续请求触发清理，不保证到秒删除。重要内容请及时保存。</p><button id="refreshRetentionBtn" class="btn btn-quiet" type="button">更新期限</button></section><div id="infoBanner" class="info-banner"><p>清空房间会移除所有设备的文字、文件和语音；不会删除已经下载到设备的文件。</p><button id="dismissBanner" class="btn btn-quiet" type="button">知道了</button></div></details>
         <section class="room-credentials" aria-label="本机密钥">
           <p id="keyState" role="status">正在确认房间…</p>
-          <label class="remember-control"><input id="rememberKey" type="checkbox" disabled> 在此设备记住密钥</label>
-          <p class="sidebar-footnote">默认仅本次会话保存。完整链接包含密钥，请只发给可信的人。已下载的文件无法收回。</p>
+          <div id="keyOptions"><label class="remember-control"><input id="rememberKey" type="checkbox" disabled> 在此设备记住密钥</label>
+          <p class="sidebar-footnote">默认仅本次会话保存。完整链接包含密钥，请只发给可信的人。已下载的文件无法收回。</p></div>
         </section>
       </div>
     </main>
   </div>
   <button id="toolsScrim" class="tools-scrim" type="button" tabindex="-1" aria-label="关闭房间工具" hidden></button>
   <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" style="display:none"><div class="modal-content" tabindex="-1"><div class="modal-header"><h2 id="modalTitle">提示</h2><button id="modalClose" class="btn btn-quiet" type="button">关闭</button></div><div id="modalBody" class="modal-body"></div></div></div>
-  <script src="assets/cipheroom-20261230-v8/libsodium-0.9.0.js"></script>
-  <script src="assets/cipheroom-20261230-v8/libsodium-wrappers-0.9.0.js"></script>
-  <script src="assets/cipheroom-20261230-v8/stream-crypto.js"></script>
-  <script src="assets/cipheroom-20261230-v8/crypto.js"></script>
-  <script src="assets/cipheroom-20261230-v8/app.js"></script>
-  <script src="assets/cipheroom-20261230-v8/qrcode.js"></script>
-  <script src="assets/cipheroom-20261230-v8/workspace-ui.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/libsodium-0.9.0.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/libsodium-wrappers-0.9.0.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/stream-crypto.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/crypto.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/app.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/pairing.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/qrcode.js"></script>
+  <script data-src="assets/cipheroom-20261231-v9/workspace-ui.js"></script>
+  <script>
+    // Parser-insert the local manifest in order, before DOMContentLoaded.
+    // data-src keeps speculative preloaders on older browsers from fetching it.
+    if (document.documentElement.className === 'full-view') {
+      (function (scripts) {
+        for (var i = 0; i < scripts.length; i++) {
+          document.write('<script src="' + scripts[i].getAttribute('data-src') + '"><\/script>');
+        }
+      }(document.querySelectorAll('script[data-src]')));
+    }
+  </script>
 </body>
 </html>

@@ -5,6 +5,21 @@
     const $ = id => document.getElementById(id);
     const getApp = () => typeof app !== 'undefined' ? app : null;
     const list = $('historyList'), input = $('messageInput');
+    const roomInput = $('roomIdInput'), keyboard = $('roomKeyboardBtn');
+    function setKeyboard(mode) {
+      roomInput.inputMode = mode;
+      keyboard.textContent = mode === 'numeric' ? 'ABC' : '123';
+      keyboard.title = mode === 'numeric' ? '切换到字母键盘' : '切换到数字键盘';
+      keyboard.setAttribute('aria-label', keyboard.title);
+      roomInput.focus();
+    }
+    keyboard.addEventListener('click', () => setKeyboard(roomInput.inputMode === 'numeric' ? 'text' : 'numeric'));
+    $('customRoomBtn').addEventListener('click', () => {
+      setMore(false, false);
+      setKeyboard('text');
+      roomInput.select();
+      getApp()?.showNotification('输入 3–12 位数字或字母，点“进入”后选择建房方式', 'info');
+    });
     const mobile = matchMedia('(max-width: 850px)');
     const reduced = matchMedia('(prefers-reduced-motion: reduce)');
     const more = $('moreMenu'), moreBtn = $('moreMenuBtn');
@@ -26,7 +41,7 @@
     }
     moreBtn.addEventListener('click', () => setMore(more.style.display === 'none', true));
     more.addEventListener('click', e => {
-      if (e.target.closest('button')) setMore(false, true);
+      if (e.target.closest('button') && more.style.display !== 'none') setMore(false, true);
     });
     document.addEventListener('click', e => { if (!e.target.closest('.more-wrap')) setMore(false, false); });
     function setDrawer(open, restore) {
@@ -132,7 +147,7 @@
       }
       function choose() {
         reset();pass.value='';$('passwordOptions').hidden=kind.value!=='password';
-        scope.textContent=kind.value==='full'?'持有链接的人可以解密此房间，请只发给可信的人。':kind.value==='password'?'口令只在本机处理，不会随链接发送。':instance.roomMode==='e2ee-v1'?'地址不含密钥，其他设备需要另行解锁。':'旧版房间使用服务器加密设置。';
+        scope.textContent=kind.value==='full'?'持有链接的人可以解密此房间，请只发给可信的人。':kind.value==='password'?'口令只在本机处理，不会随链接发送。':instance.roomMode==='e2ee-v1'?'地址不含密钥，其他设备需要另行解锁。':instance.roomMode==='compat-v1'?'兼容房未加密，服务器可读，请勿传敏感内容。':'旧版房间使用服务器加密设置。';
         if(kind.value!=='password')generate();
       }
       kind.addEventListener('change',choose);pass.addEventListener('input',reset);
@@ -154,8 +169,8 @@
       return `${seconds} 秒`;
     }
     async function refreshRetention() {
-      const instance = getApp(), room = instance?.currentRoom;
-      if (!room || retentionPending) return;
+      const instance = getApp(), room = instance?.currentRoom, binding = instance?.roomInstance;
+      if (!room || retentionPending || instance._bindingInvalid) return;
       retentionPending = true;
       $('refreshRetentionBtn').disabled = true;
       const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
@@ -166,7 +181,7 @@
         const result = await response.json(), data = result.data;
         if (!response.ok || !result.success || !data || data.cleanup_mode !== 'lazy' ||
             ![data.retention_seconds, data.last_activity, data.expires_at, data.now].every(Number.isFinite) || data.retention_seconds <= 0) throw new Error('unavailable');
-        if (getApp()?.currentRoom !== room) return;
+        if (getApp()?.currentRoom !== room || instance.roomInstance !== binding) return;
         retentionRoom = room;
         const rule = `无活动 ${duration(data.retention_seconds)}后可清理`;
         $('retentionRule').textContent = rule;
@@ -174,7 +189,7 @@
         const expiry = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' }).format(new Date(data.expires_at * 1000));
         $('retentionExpiry').textContent = `当前预计到期：${expiry}${data.expires_at <= data.now ? '（已达到可清理时间）' : ''}。此时间随房间活动更新。`;
       } catch (_) {
-        if (getApp()?.currentRoom === room) {
+        if (getApp()?.currentRoom === room && instance.roomInstance === binding) {
           $('retentionRule').textContent = '暂无法读取存放期限，请稍后更新。';
           $('retentionExpiry').textContent = '';
           $('roomExpiryText').textContent = '期限暂无法读取';
@@ -195,7 +210,7 @@
     }, 500);
     setInterval(() => { if (!document.hidden) refreshRetention(); }, 60000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRetention(); });
-    new MutationObserver(() => { if (getApp()?.currentRoom !== retentionRoom) refreshRetention(); }).observe($('currentRoomBadge'), { childList: true });
+    new MutationObserver(() => { if (getApp()?.currentRoom !== retentionRoom) refreshRetention(); }).observe($('currentRoomBadge'), { childList: true, subtree: true });
     // Reuse the existing upload action across the whole transfer surface.
     const stage = document.querySelector('.history-stage');
     let dragDepth = 0;

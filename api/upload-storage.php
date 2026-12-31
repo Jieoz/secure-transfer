@@ -13,8 +13,16 @@ function validFileEnvelope($value, $wireSize) {
     foreach (['id', 'iv', 'manifest'] as $key) if (!is_string($value[$key]) || $value[$key] === '' || strlen($value[$key]) > ($key === 'manifest' ? 16384 : 256)) return false;
     return is_int($value['chunkBytes']) && $value['chunkBytes'] > 0 && $value['chunkBytes'] <= 1048576 && is_int($value['count']) && $value['count'] > 0 && $value['count'] <= MAX_FILE_SIZE;
 }
-function validateUploadContract($data, $metadata) {
-    if (array_key_exists('_room_instance', $metadata) && $metadata['_room_instance'] !== ($data['room_instance'] ?? null)) throw new RuntimeException('ROOM_INSTANCE_MISMATCH', 409);
+function validateUploadContract($data, $metadata, $clientId) {
+    $binding = [];
+    if (array_key_exists('_room_instance', $metadata)) $binding['room_instance'] = $metadata['_room_instance'];
+    if (isset($metadata['_mode'])) $binding['mode'] = $metadata['_mode'];
+    validateRoomInstance($data, $binding);
+    if (!empty($metadata['_plain_only'])) requirePlainRoom($data);
+    if (isCompatRoom($data) || !empty($metadata['_plain_only'])) {
+        if (($metadata['encrypted'] ?? null) !== false) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
+        requireRoomClient($data, $clientId);
+    }
     if (!isE2EERoom($data)) {
         if (isset($metadata['fileEnvelope'])) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
         return;
@@ -26,6 +34,9 @@ function validateUploadContract($data, $metadata) {
 }
 
 function uploadMetadata($file, $fields) {
+    $binding = [];
+    if (array_key_exists('room_instance', $fields)) $binding['_room_instance'] = $fields['room_instance'];
+    if (isset($fields['mode'])) $binding['_mode'] = $fields['mode'];
     if (isset($fields['fileEnvelope']) || isset($fields['envelopeVersion'])) {
         $raw = $fields['fileEnvelope'] ?? null;
         if (!is_string($raw) || strlen($raw) > 16384 || strlen($raw) === 0) return ['error' => '无效的fileEnvelope'];
@@ -37,9 +48,9 @@ function uploadMetadata($file, $fields) {
         foreach (['isVoice', 'voiceDuration', 'voiceMime'] as $field) if (isset($fields[$field])) return ['error' => '语音元数据必须封装于密文'];
         $metadata = ['name' => 'encrypted.bin', 'type' => 'application/octet-stream', 'size' => (int)$file['size'], 'encrypted' => true,
             'voice' => false, 'duration' => 0, 'mime' => '', 'envelopeVersion' => 1, 'fileEnvelope' => $envelope, '_wire_size' => (int)$file['size']];
-        if (array_key_exists('room_instance', $fields)) $metadata['_room_instance'] = $fields['room_instance'];
-        return $metadata;
+        return $metadata + $binding;
     }
+    if (!in_array($fields['encrypted'] ?? 'false', ['true', 'false'], true)) return ['error' => '无效的加密标志'];
     $encrypted = ($fields['encrypted'] ?? 'false') === 'true';
     $originalName = $encrypted ? ($fields['originalName'] ?? $file['name']) : $file['name'];
     $originalType = $encrypted ? ($fields['originalType'] ?? $file['type']) : $file['type'];
@@ -64,6 +75,15 @@ function uploadMetadata($file, $fields) {
         'application/zip', 'application/x-rar-compressed', 'application/x-7z-compressed',
         'application/gzip', 'application/x-tar', 'application/json', 'application/xml'
     ];
+    // Older readers and browser file pickers may use generic binary MIME for books.
+    $extension = safeStoredExtension($originalName);
+    if (in_array($extension, ['mobi', 'prc', 'azw', 'azw3'], true)) {
+        $allowedTypes = array_merge($allowedTypes, ['application/octet-stream', 'application/x-mobipocket-ebook',
+            'application/x-palm-database', 'application/vnd.palm', 'application/vnd.amazon.ebook',
+            'application/x-mobi8-ebook', 'application/x-azw3', 'application/x-mobi']);
+    } elseif ($extension === 'txt') {
+        $allowedTypes[] = 'application/octet-stream';
+    }
     if (!isAllowedUploadMime($originalType, $allowedTypes)) {
         return ['error' => '不支持的文件类型'];
     }
@@ -72,7 +92,31 @@ function uploadMetadata($file, $fields) {
         'voice' => isset($fields['isVoice']) && $fields['isVoice'] === 'true',
         'duration' => isset($fields['voiceDuration']) ? max(0, floatval($fields['voiceDuration'])) : 0,
         'mime' => $fields['voiceMime'] ?? ''
-    ];
+    ] + $binding;
+}
+
+function formUploadMetadata($file, $fields) {
+    if (!is_array($file) || ($file['error'] ?? null) !== UPLOAD_ERR_OK || !is_string($file['name'] ?? null) ||
+        !is_string($file['tmp_name'] ?? null) || !is_uploaded_file($file['tmp_name']) || !is_string($file['type'] ?? null) ||
+        !is_int($file['size'] ?? null) || $file['size'] < 0) throw new RuntimeException('上传文件无效或不完整', 400);
+    if ($file['size'] > MAX_FILE_SIZE) throw new RuntimeException('文件大小不能超过 500MB', 400);
+    $metadata = uploadMetadata($file, $fields);
+    if (isset($metadata['error'])) throw new RuntimeException($metadata['error'], 400);
+    return $metadata;
+}
+
+function saveFormUpload($file, $fields, $identity, $plainOnly = false) {
+    $room = $fields['room'];
+    $metadata = formUploadMetadata($file, $fields);
+    $fingerprint = null;
+    if ($identity !== null) {
+        $payloadHash = hash_file('sha256', $file['tmp_name']);
+        if ($payloadHash === false) throw new RuntimeException('无法读取上传内容', 500);
+        unset($fields['room'], $fields['client_id'], $fields['request_id']);
+        $fingerprint = requestFingerprint([$metadata, $file['name'], $file['type'], $fields, $payloadHash]);
+    }
+    if ($plainOnly) $metadata['_plain_only'] = true;
+    return saveUploadedPayload($room, $file['tmp_name'], $metadata, true, null, null, null, $identity, $fingerprint);
 }
 
 function newStoredFilename($name) {
@@ -115,8 +159,16 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
     }
     $filename = $filename === null ? newStoredFilename($metadata['name']) : $filename;
     $path = UPLOADS_DIR . '/' . $filename;
-    $result = withRoomLock($room, function ($roomData) use ($source, $metadata, $httpUpload, $filename, $path, $uploadId, $clientId, $identity, $fingerprint) {
-        validateUploadContract($roomData, $metadata);
+    $moved = false;
+    $initializer = !$httpUpload || isset($metadata['_room_instance']) || isset($metadata['fileEnvelope']) ||
+        !empty($metadata['_plain_only']) || ($metadata['_mode'] ?? 'legacy') !== 'legacy' ? 'missingRoom' : null;
+    if (!empty($metadata['_new_drop'])) $initializer = function () { return newRoomState('drop-v1'); };
+    $result = withRoomLock($room, function ($roomData) use ($room, $source, $metadata, $httpUpload, $filename, $path, $uploadId, $clientId, $identity, $fingerprint, &$moved) {
+        if (!empty($metadata['_new_drop'])) {
+            if (file_exists(getRoomFile($room))) throw new RuntimeException('ROOM_EXISTS', 409);
+        } else {
+            validateUploadContract($roomData, $metadata, $clientId ?? $identity['client_id'] ?? null);
+        }
         if ($identity !== null) {
             $receipt = lookupRequestReceipt($roomData, $identity, 'upload', $fingerprint);
             if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'upload', $receipt)];
@@ -136,10 +188,11 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
         // coexist with the intact source. Always replace it from that source.
         if (!is_file($path) || (!$httpUpload && is_file($source))) {
             if (!is_file($source) || ($httpUpload ? !@move_uploaded_file($source, $path) : !@rename($source, $path))) {
-                return [$roomData, ['error' => '文件保存失败']];
+                throw new RuntimeException('文件保存失败', 500);
             }
+            $moved = true;
         } elseif ($httpUpload) {
-            return [$roomData, ['error' => '文件保存失败']];
+            throw new RuntimeException('文件保存失败', 500);
         }
         $content = [
             'name' => $metadata['name'], 'filename' => $filename, 'type' => $metadata['type'],
@@ -164,11 +217,15 @@ function saveUploadedPayload($room, $source, $metadata, $httpUpload, $filename =
         }
         $roomData['files'][] = $record;
         $roomData['last_access'] = time();
+        if (isDropRoom($roomData)) {
+            $roomData['created'] = $roomData['last_access'];
+            return [$roomData, dropResult($room, $roomData)];
+        }
         $response = uploadRecordResult($record);
         if ($identity !== null) $response = recordRequestReceipt($roomData, $identity, 'upload', $response, $fingerprint);
         return [$roomData, $response];
-    });
-    if ((!$result['success'] || isset($result['data']['error'])) && $httpUpload) {
+    }, $initializer);
+    if (!$result['success'] && $httpUpload && $moved) {
         @unlink($path);
     }
     return $result;

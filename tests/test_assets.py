@@ -5,7 +5,7 @@ import unittest
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-CANONICAL = {'app.js', 'qrcode.js', 'workspace-ui.js', 'ui.css', 'crypto.js', 'stream-crypto.js',
+CANONICAL = {'app.js', 'pairing.js', 'pairing.css', 'qrcode.js', 'workspace-ui.js', 'ui.css', 'crypto.js', 'stream-crypto.js',
              'libsodium-0.9.0.js', 'libsodium-wrappers-0.9.0.js'}
 
 
@@ -16,8 +16,9 @@ class Resources(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == 'script' and attrs.get('src'):
-            self.paths.append(attrs['src'])
+        if tag == 'script':
+            # Include both actual script references and the gated full-view manifest.
+            self.paths.extend(attrs[key] or '' for key in ('src', 'data-src') if key in attrs)
         if tag == 'link' and attrs.get('rel') == 'stylesheet':
             self.paths.append(attrs.get('href', ''))
 
@@ -50,6 +51,7 @@ class ServedAssetsRegression(unittest.TestCase):
         for first, second in [('libsodium-0.9.0.js', 'libsodium-wrappers-0.9.0.js'),
                               ('libsodium-wrappers-0.9.0.js', 'stream-crypto.js'),
                               ('stream-crypto.js', 'app.js'), ('crypto.js', 'app.js'),
+                              ('app.js', 'pairing.js'), ('pairing.js', 'workspace-ui.js'),
                               ('app.js', 'workspace-ui.js'), ('qrcode.js', 'workspace-ui.js')]:
             self.assertLess(order.index(first), order.index(second))
         for notice in (ROOT / 'LICENSE-qrcode.txt', ROOT / 'vendor/libsodium-NOTICES'):

@@ -40,7 +40,8 @@ function cleanupOldFiles($dryRun = false) {
                 if (!is_array($data) || !isset($data['files']) || !is_array($data['files'])) {
                     $summary['failed']++; $completeScan = false; continue;
                 }
-                $expired = $now - (int)($data['last_access'] ?? filemtime($file)) > FILE_TTL;
+                $expired = isDropRoom($data) ? $now >= dropExpiresAt($data) :
+                    $now - (int)($data['last_access'] ?? filemtime($file)) > FILE_TTL;
                 $names = [];
                 foreach ($data['files'] as $record) {
                     $info = json_decode($record['content'] ?? '', true);

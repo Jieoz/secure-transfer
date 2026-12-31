@@ -19,8 +19,12 @@ if ($method === 'POST') {
 
     // Only legacy clients may implicitly create a missing room. A reconnect
     // after expiry must not replace an encrypted room with a legacy room.
-    $initializer = ($input['mode'] ?? 'legacy') === 'legacy' ? null : 'missingRoom';
+    $initializer = ($input['mode'] ?? 'legacy') === 'legacy' && !isset($input['room_instance']) ? null : function () {
+        limitRoomAccess('join');
+        missingRoom();
+    };
     $transaction = withRoomLock($room, function ($data) use ($room, $clientId, $input) {
+        if (!isKnownClient($data, $clientId) && file_exists(getRoomFile($room))) limitRoomAccess('join');
         validateRoomContract($data, $input, isE2EERoom($data));
         registerRoomClient($data, $clientId, $input['ua'] ?? '');
         return [$data, roomJoinResult($room, $data, $clientId)];
@@ -29,7 +33,9 @@ if ($method === 'POST') {
 } elseif ($method === 'GET') {
     $room = $_GET['room'] ?? '';
     validateRoom($room);
+    admitRoomRequest('lookup');
     $roomData = loadRoomData($room);
+    checkRoomRead($roomData);
     respond(true, array_merge([
         'clients' => getPublicClients($roomData['clients']),
         'latest_message_id' => latestRoomItem($roomData),

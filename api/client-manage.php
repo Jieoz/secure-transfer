@@ -17,7 +17,8 @@ $actorId = sanitizeClientId($input['client_id'] ?? '');
 
 validateRoom($room);
 
-$result = withRoomLock($room, function($roomData) use ($action, $targetId, $actorId) {
+$result = withRoomLock($room, function($roomData) use ($action, $targetId, $actorId, $input) {
+    validateRoomInstance($roomData, $input);
     if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
         $roomData['clients'] = [];
     }
@@ -48,9 +49,10 @@ $result = withRoomLock($room, function($roomData) use ($action, $targetId, $acto
         'kicked' => array_keys($roomData['kicked']),
         'actor' => $actorId
     ]];
-});
+}, 'missingRoom');
 
 if (!$result['success']) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? '无法管理设备');
 }
 if (isset($result['data']['error'])) {

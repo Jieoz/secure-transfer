@@ -4,21 +4,28 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/request-receipts.php';
 $input = explicitRoomInput();
 $identity = requestIdentity($input, true);
-if (($input['mode'] ?? 'e2ee-v1') !== 'e2ee-v1' || ($input['envelopeVersion'] ?? null) !== 1) { http_response_code(400); respond(false, null, 'UNSUPPORTED_ENVELOPE_VERSION'); }
+$mode = $input['mode'] ?? 'e2ee-v1';
+if (!(($mode === 'e2ee-v1' && ($input['envelopeVersion'] ?? null) === 1) ||
+      ($mode === 'compat-v1' && !isset($input['envelopeVersion'])))) {
+    http_response_code(400); respond(false, null, 'UNSUPPORTED_ENVELOPE_VERSION');
+}
+if (array_key_exists('pair_check', $input) && ($mode !== 'e2ee-v1' || !is_string($input['pair_check']) ||
+    !preg_match('/^[a-f0-9]{64}$/D', $input['pair_check']))) {
+    http_response_code(400); respond(false, null, 'INVALID_PAIR_CHECK');
+}
 $room = $input['room'];
-$result = withRoomLock($room, function ($data) use ($room, $input, $identity) {
+admitRoomRequest('create');
+$result = withRoomLock($room, function ($data) use ($room, $input, $identity, $mode) {
     if (file_exists(getRoomFile($room))) {
         $creation = $data['_creation'] ?? null;
-        if (is_array($creation) && $creation['identity'] === $identity) return [$data, $creation['result']];
+        if (roomMode($data) === $mode && is_array($creation) && $creation['identity'] === $identity &&
+            ($data['pair_check'] ?? null) === ($input['pair_check'] ?? null)) return [$data, $creation['result']];
         throw new RuntimeException('ROOM_EXISTS', 409);
     }
+    if (isset($input['pair_check'])) $data['pair_check'] = $input['pair_check'];
     registerRoomClient($data, $identity['client_id'], $input['ua'] ?? '');
     $response = roomJoinResult($room, $data, $identity['client_id']);
     $data['_creation'] = ['identity' => $identity, 'result' => $response];
     return [$data, $response];
-}, function () {
-    return ['mode' => 'e2ee-v1', 'envelopeVersion' => 1, 'room_instance' => bin2hex(random_bytes(16)),
-        'encryption' => ['mode' => 'e2ee-v1', 'enabled' => true, 'envelopeVersion' => 1],
-        'messages' => [], 'files' => [], 'clients' => [], 'kicked' => [], 'created' => time(), 'last_access' => time()];
-});
+}, function () use ($mode) { return newRoomState($mode); });
 finishRoomTransaction($result);

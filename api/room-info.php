@@ -9,17 +9,11 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 $room = $_GET['room'] ?? '';
 if (!is_string($room)) respond(false, null, '无效的房间ID格式');
 validateRoom($room);
-$gate = fopen(ROOMS_DIR . '/.storage.lock', 'c');
-if (!$gate || !flock($gate, LOCK_SH)) respond(false, null, '无法读取房间信息');
-$lock = fopen(getRoomFile($room) . '.lock', 'c');
-if (!$lock || !flock($lock, LOCK_SH)) respond(false, null, '无法读取房间信息');
-$file = getRoomFile($room);
-$data = is_file($file) && !is_link($file) ? json_decode(file_get_contents($file), true) : null;
-$lastActivity = is_array($data) ? (int)($data['last_access'] ?? filemtime($file)) : null;
-flock($lock, LOCK_UN);
-fclose($lock);
-flock($gate, LOCK_UN);
-fclose($gate);
+admitRoomRequest('lookup');
+header('Cache-Control: no-store');
+try { $data = roomSnapshot($room); }
+catch (RuntimeException $e) { http_response_code($e->getCode()); respond(false, null, $e->getMessage()); }
+$lastActivity = is_array($data) ? (int)$data['last_access'] : null;
 respond(true, [
     'retention_seconds' => FILE_TTL,
     'last_activity' => $lastActivity,

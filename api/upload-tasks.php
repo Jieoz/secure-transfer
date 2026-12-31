@@ -4,7 +4,7 @@ function privateUploadDirectory($create = false) {
     $webroot = realpath(dirname(__DIR__));
     $private = rtrim(sys_get_temp_dir(), '/') . '/cipheroom-resumable-' . substr(hash('sha256', $webroot), 0, 20);
     if (!file_exists($private) && !is_link($private) && !$create) return null;
-    if (is_link($private) || (!is_dir($private) && (!$create || !@mkdir($private, 0700, true)))) throw new RuntimeException('无法创建私有上传目录', 500);
+    if (is_link($private) || (!is_dir($private) && (!$create || (!@mkdir($private, 0700, true) && !is_dir($private))))) throw new RuntimeException('无法创建私有上传目录', 500);
     $resolved = realpath($private);
     if ($resolved === false || $resolved === $webroot || strpos($resolved . '/', $webroot . '/') === 0 || (fileperms($private) & 0077)) throw new RuntimeException('上传临时目录不安全', 500);
     return $private;

@@ -19,7 +19,7 @@ if (!$filename) {
 }
 
 // 验证文件名格式（防止路径遍历攻击）
-if (!preg_match('/^[a-zA-Z0-9_\-\.]+$/', $filename)) {
+if (!is_string($filename) || !preg_match('/^[a-zA-Z0-9_\-\.]+$/D', $filename)) {
     http_response_code(400);
     echo '无效的文件名';
     exit();
@@ -35,6 +35,7 @@ if (!file_exists($filePath)) {
 
 // 加载房间数据验证文件访问权限
 $roomData = loadRoomData($room);
+checkRoomRead($roomData, true);
 $fileExists = false;
 $originalName = $filename;
 
@@ -94,8 +95,8 @@ if ($mimeType === 'application/octet-stream') {
     
     if (isset($audioMimeTypes[$extension])) {
         $mimeType = $audioMimeTypes[$extension];
-    } else {
-        // 最后尝试系统检测
+    } elseif (function_exists('mime_content_type')) {
+        // fileinfo is optional on minimal PHP installations.
         $detectedType = mime_content_type($filePath);
         if ($detectedType && strpos($detectedType, 'audio/') === 0) {
             $mimeType = $detectedType;

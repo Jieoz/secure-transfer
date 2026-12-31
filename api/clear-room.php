@@ -46,11 +46,11 @@ $result = withRoomLock($room, function ($roomData) use ($actorId, $input) {
         'last_clear' => $clearTime,
         'clear_id' => uniqid('', true),
         'clients' => $roomData['clients'],
-        'encryption' => isE2EERoom($roomData) ? publicEncryptionState($roomData) : buildEncryptionState(true, $actorId),
+        'encryption' => roomMode($roomData) === 'legacy' ? buildEncryptionState(true, $actorId) : publicEncryptionState($roomData),
         'kicked' => isset($roomData['kicked']) && is_array($roomData['kicked']) ? $roomData['kicked'] : []
     ];
 
-    foreach (['mode', 'envelopeVersion', 'room_instance', '_creation'] as $field) {
+    foreach (['mode', 'envelopeVersion', 'room_instance', '_creation', 'pair_check'] as $field) {
         if (array_key_exists($field, $roomData)) $cleared[$field] = $roomData[$field];
     }
     return [$cleared, [

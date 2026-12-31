@@ -20,7 +20,9 @@ if (!$clientId) {
     respond(false, null, '缺少或无效的client_id');
 }
 
-$result = withRoomLock($room, function($roomData) use ($action, $clientId) {
+$result = withRoomLock($room, function($roomData) use ($action, $clientId, $input) {
+    validateRoomInstance($roomData, $input);
+    if (isCompatRoom($roomData)) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
     if (isE2EERoom($roomData)) throw new RuntimeException('E2EE_REQUIRED', 409);
     if (!isset($roomData['clients']) || !is_array($roomData['clients'])) {
         $roomData['clients'] = [];
@@ -45,9 +47,10 @@ $result = withRoomLock($room, function($roomData) use ($action, $clientId) {
     }
 
     return [$roomData, ['encryption' => publicEncryptionState($roomData)]];
-});
+}, 'missingRoom');
 
 if (!$result['success']) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? '保存加密状态失败');
 }
 

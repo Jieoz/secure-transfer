@@ -29,6 +29,10 @@ async function main() {
     assert.deepEqual(sent, ['/api/room-info.php']);
     await page.fill('#room', 'litelegacy');
     await page.click('#joinBtn');
+    await page.locator('#createBtn').waitFor({timeout: 5000});
+    assert(await page.locator('#sendBtn').isDisabled());
+    assert.deepEqual(sent, ['/api/room-info.php', '/api/room-info.php']);
+    await page.click('#createBtn');
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('已进入房间'));
     assert(await page.locator('#sendBtn').isEnabled());
     await page.fill('#text', 'legacy fixture');
@@ -36,8 +40,26 @@ async function main() {
     await page.click('#sendBtn');
     assert.equal((await (await posted).json()).success, true);
     await page.locator('#msgs li').filter({hasText: 'legacy fixture'}).first().waitFor();
+    // An actual pre-mode room is not the same as a newly created compatibility room.
+    const peer = {room: 'oldplain', client_id: 'old_plain_fixture'};
+    const post = (endpoint, body) => fetch(`${origin}/api/${endpoint}.php`, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
+    assert.equal((await post('client-ping', peer)).data.mode, 'legacy');
+    const plain = await post('set-encryption', {...peer, action: 'disable'});
+    assert.equal(plain.data.encryption.enabled, false);
+    await page.goto(`${origin}/lite.html?room=${peer.room}`);
+    await page.click('#joinBtn');
+    await page.locator('#sendBtn:enabled').waitFor();
+    assert.equal((await post('send-message', {...peer, request_id:'old_plain_message',
+      message:{encrypted:false,data:'from old version'}})).success, true);
+    await page.click('#refreshBtn');
+    await page.locator('#msgs li').filter({hasText:'from old version'}).waitFor();
+    await page.fill('#text','from lite'); await page.click('#sendBtn');
+    await page.locator('#msgs li').filter({hasText:'from lite'}).waitFor();
+    const history = await fetch(`${origin}/api/get-history.php?${new URLSearchParams(peer)}`).then(r=>r.json());
+    assert.deepEqual(history.data.history.at(-1).content, {encrypted: false, data: 'from lite'});
     assert.deepEqual(errors, []);
-    console.log('PASS lite: encrypted rooms stay closed; legacy still sends and displays');
+    console.log('PASS lite: encrypted rooms stay closed; compatibility and actual legacy rooms exchange text');
   } finally { await browser.close(); }
 }
 main().catch(error => {console.error(error); process.exitCode = 1;});

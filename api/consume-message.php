@@ -22,7 +22,8 @@ if (!$actorId) {
     respond(false, null, '缺少或无效的client_id');
 }
 
-$result = withRoomLock($room, function ($data) use ($id, $actorId) {
+$result = withRoomLock($room, function ($data) use ($id, $actorId, $input) {
+    validateRoomInstance($data, $input);
     if (!isKnownClient($data, $actorId)) {
         return [$data, ['error' => '未登记的客户端不能消费消息']];
     }
@@ -48,9 +49,10 @@ $result = withRoomLock($room, function ($data) use ($id, $actorId) {
     }
 
     return [$data, ['removed_id' => $id]];
-});
+}, 'missingRoom');
 
 if (!$result['success']) {
+    http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? '保存失败');
 }
 if (isset($result['data']['error'])) {

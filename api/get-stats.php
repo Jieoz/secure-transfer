@@ -7,9 +7,11 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 
 $room = $_GET['room'] ?? '';
 validateRoom($room);
+admitRoomRequest('lookup');
 
 // 加载房间数据
 $roomData = loadRoomData($room);
+checkRoomRead($roomData);
 
 $messageCount = count($roomData['messages']);
 $fileCount = count($roomData['files']);

@@ -38,6 +38,7 @@ define('ROOMS_DIR', __DIR__ . '/../rooms');
 define('UPLOADS_DIR', __DIR__ . '/../uploads');
 define('MAX_FILE_SIZE', 500 * 1024 * 1024); // 500MB
 define('FILE_TTL', 60 * 60); // 1小时无活动后清理
+define('CLIENT_ONLINE_TTL', 300);
 
 // 确保目录存在
 if (!defined('CIPHEROOM_READ_ONLY_LIFECYCLE') && !is_dir(ROOMS_DIR)) {
@@ -92,9 +93,14 @@ function sanitizeClientId($clientId) {
     return $clientId;
 }
 
-function isKnownClient($roomData, $clientId) {
+function isKnownClient($roomData, $clientId, $allowIdle = false) {
     $clientId = sanitizeClientId($clientId);
-    return $clientId !== '' && isset($roomData['clients']) && is_array($roomData['clients']) && isset($roomData['clients'][$clientId]);
+    if ($clientId === '' || !is_array($roomData['clients'] ?? null) || !isset($roomData['clients'][$clientId])) return false;
+    $client = $roomData['clients'][$clientId];
+    // Retained plaintext readers do not count as active clients for management operations.
+    if (!isPlainRoom($roomData)) return empty($client['_idle']);
+    $now = time();
+    return ($allowIdle || empty($client['_idle'])) && $now - (int)($client['last_seen'] ?? $now) <= FILE_TTL;
 }
 
 function getClientPublicRecord($client, $includeSensitive = true) {
@@ -119,7 +125,9 @@ function getPublicClients($clients, $includeSensitive = true) {
         return [];
     }
     $out = [];
+    $now = time();
     foreach ($clients as $client) {
+        if ($now - (int)($client['last_seen'] ?? $now) > CLIENT_ONLINE_TTL) continue;
         $out[] = getClientPublicRecord($client, $includeSensitive);
     }
     return $out;
@@ -181,19 +189,16 @@ function return_bytes($val) {
     return $val;
 }
 
+function validRoomId($room) {
+    return is_string($room) && preg_match('/^(?:[a-zA-Z0-9]{3,12}|[a-zA-Z]+-[a-f0-9]{6}|[a-f0-9]{16})$/D', $room);
+}
+
 function validateRoom($room) {
     if (!$room) {
         respond(false, null, '房间ID不能为空');
     }
 
-    // 支持格式：
-    // - PIN码：6位数字
-    // - 自定义房间号：字母、数字，3-12位（简化）
-    // - 旧版本兼容
-    if (!preg_match('/^\d{6}$/', $room) &&                     // 6位数字PIN
-        !preg_match('/^[a-zA-Z0-9]{3,12}$/', $room) &&         // 简化的自定义房间号
-        !preg_match('/^[a-zA-Z]+-[a-f0-9]{6}$/', $room) &&     // 旧版本单词+hex
-        !preg_match('/^[a-f0-9]{16}$/', $room)) {              // 最旧版本hex
+    if (!validRoomId($room)) {
         respond(false, null, '无效的房间ID格式');
     }
 
@@ -215,7 +220,8 @@ function loadRoomData($room) {
         'updated_at' => null,
         'updated_by' => null
     ];
-    $defaultEncryption = is_array($existing) && isE2EERoom($existing) ? publicEncryptionState($existing) : buildEncryptionState(true, 'system');
+    $fixedMode = is_array($existing) && (isE2EERoom($existing) || isCompatRoom($existing) || isDropRoom($existing));
+    $defaultEncryption = $fixedMode ? publicEncryptionState($existing) : buildEncryptionState(true, 'system');
     $defaults = [
         'messages' => [],
         'files' => [],
@@ -250,7 +256,7 @@ function loadRoomData($room) {
         $data['kicked'] = [];
     }
 
-    if (isE2EERoom($data)) {
+    if ($fixedMode) {
         $data['encryption'] = publicEncryptionState($data);
         return $data;
     }
@@ -317,7 +323,17 @@ function withRoomLockInternal($room, $callback, $initializer = null) {
             return ['success' => false, 'error' => '无法锁定房间数据'];
         }
 
-        $roomData = !file_exists($file) && $initializer !== null ? $initializer() : loadRoomData($room);
+        clearstatcache(true, $file);
+        $missing = !file_exists($file);
+        // Legacy implicit creation shares the same budget and room lock as explicit creation.
+        if ($missing && $initializer === null) limitRoomAccess('create');
+        $roomData = $missing && $initializer !== null ? $initializer() : loadRoomData($room);
+        if (!$missing && $initializer !== null && isDropRoom($roomData) && dropExpiresAt($roomData) <= time()) {
+            // Explicit creators check file_exists under this same lock. A missing-room
+            // handler throws before unlink; the normal reference scan reclaims orphan files.
+            $roomData = $initializer();
+            if (is_link($file) || !@unlink($file)) throw new RuntimeException('无法清理过期取件码', 500);
+        }
         $callbackResult = $callback($roomData);
         if (!is_array($callbackResult) || count($callbackResult) < 2) {
             flock($lockHandle, LOCK_UN);
@@ -383,7 +399,8 @@ function formatFileSize($bytes) {
 }
 
 function isSiteStoredFilename($name) {
-    return is_string($name) && preg_match('/^[a-f0-9]{13}\.[0-9]{8}_[0-9]{10}(?:\.[a-z0-9]{1,8})?$/D', $name);
+    // uniqid('', true) appends a decimal digit before the dot. Also retain the older 13-character form.
+    return is_string($name) && preg_match('/^[a-f0-9]{13}[0-9]?\.[0-9]{8}_[0-9]{10}(?:\.[a-z0-9]{1,8})?$/D', $name);
 }
 
 require_once __DIR__ . '/storage-cleanup.php';

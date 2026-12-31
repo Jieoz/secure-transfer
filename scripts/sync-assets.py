@@ -7,7 +7,7 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ('ui.css', 'vendor/libsodium-0.9.0.js', 'vendor/libsodium-wrappers-0.9.0.js',
-           'stream-crypto.js', 'crypto.js', 'app.js', 'qrcode.js', 'workspace-ui.js',
+           'stream-crypto.js', 'crypto.js', 'app.js', 'pairing.js', 'pairing.css', 'qrcode.js', 'workspace-ui.js',
            'vendor/libsodium-NOTICES', 'LICENSE-qrcode.txt')
 
 

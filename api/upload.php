@@ -34,6 +34,7 @@ if (!isset($_FILES['file'])) {
 
 $file = $_FILES['file'];
 
+if (!is_int($file['error'] ?? null)) { http_response_code(400); respond(false, null, '上传文件无效'); }
 if ($file['error'] !== UPLOAD_ERR_OK) {
     $errorMessages = [
         UPLOAD_ERR_INI_SIZE => '文件大小超过服务器限制',
@@ -49,29 +50,11 @@ if ($file['error'] !== UPLOAD_ERR_OK) {
     respond(false, null, $errorMessage);
 }
 
-if ($file['size'] > MAX_FILE_SIZE) {
-    respond(false, null, '文件大小不能超过 500MB');
-}
-
 require_once __DIR__ . '/upload-storage.php';
 require_once __DIR__ . '/request-receipts.php';
 $identity = requestIdentity($_POST);
-$metadata = uploadMetadata($file, $_POST);
-if (isset($metadata['error'])) {
-    respond(false, null, $metadata['error']);
-}
-$fingerprint = null;
-if ($identity !== null) {
-    $payloadHash = hash_file('sha256', $file['tmp_name']);
-    if ($payloadHash === false) {
-        http_response_code(500);
-        respond(false, null, '无法读取上传内容');
-    }
-    $fields = $_POST;
-    unset($fields['room'], $fields['client_id'], $fields['request_id']);
-    $fingerprint = requestFingerprint([$metadata, $file['name'], $file['type'], $fields, $payloadHash]);
-}
-$result = saveUploadedPayload($room, $file['tmp_name'], $metadata, true, null, null, null, $identity, $fingerprint);
+try { $result = saveFormUpload($file, $_POST, $identity); }
+catch (RuntimeException $e) { http_response_code($e->getCode()); respond(false, null, $e->getMessage()); }
 if (!$result['success'] || isset($result['data']['error'])) {
     http_response_code($result['status'] ?? 500);
     respond(false, null, $result['error'] ?? ($result['data']['error'] ?? '保存文件记录失败'));

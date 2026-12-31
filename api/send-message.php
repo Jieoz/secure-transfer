@@ -26,8 +26,9 @@ if (!isset($message['encrypted']) || !isset($message['data'])) {
     respond(false, null, '无效的消息格式');
 }
 
-if ($message['encrypted'] && !is_string($message['data'])) {
-    respond(false, null, '加密消息数据必须是字符串');
+if (!is_string($message['data'])) {
+    http_response_code(400);
+    respond(false, null, '消息数据必须是字符串');
 }
 
 if (!$message['encrypted'] && strlen($message['data']) > 5000) {
@@ -39,6 +40,11 @@ $fingerprint = requestFingerprint($message);
 
 $result = withRoomLock($room, function($roomData) use ($message, $identity, $fingerprint, $input) {
     validateRoomInstance($roomData, $input);
+    if (isCompatRoom($roomData)) {
+        if ($message['encrypted'] !== false || isset($message['iv'])) throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
+        if ($identity === null) throw new RuntimeException('缺少request_id', 400);
+        requireRoomClient($roomData, $identity['client_id']);
+    }
     if (isset($message['envelopeVersion']) && !isE2EERoom($roomData)) {
         throw new RuntimeException('ROOM_MODE_MISMATCH', 409);
     }
@@ -52,25 +58,8 @@ $result = withRoomLock($room, function($roomData) use ($message, $identity, $fin
             throw new RuntimeException('无效的加密消息格式', 400);
         }
     }
-    $receipt = lookupRequestReceipt($roomData, $identity, 'message', $fingerprint);
-    if ($receipt !== null) return [$roomData, replayRequestReceipt($roomData, 'message', $receipt)];
-    admitRequestReceipt($roomData, $identity);
-    // 创建消息记录
-    $messageRecord = [
-        'id' => nextItemId($roomData),
-        'type' => 'message',
-        'content' => $message,
-        'timestamp' => time(),
-        // 仅服务端留存，用于排障；get-history 默认会脱敏
-        'ip' => $_SERVER['REMOTE_ADDR'] ?? 'unknown'
-    ];
-
-    $roomData['messages'][] = $messageRecord;
-    $roomData['last_access'] = time();
-
-    $response = recordRequestReceipt($roomData, $identity, 'message', ['id' => $messageRecord['id']], $fingerprint);
-    return [$roomData, $response];
-}, isset($message['envelopeVersion']) ? 'missingRoom' : null);
+    return appendRoomMessage($roomData, $message, $identity, $fingerprint);
+}, isset($message['envelopeVersion']) || isset($input['room_instance']) || ($input['mode'] ?? 'legacy') !== 'legacy' ? 'missingRoom' : null);
 
 if (!$result['success']) {
     http_response_code($result['status'] ?? 500);

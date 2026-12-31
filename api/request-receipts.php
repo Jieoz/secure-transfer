@@ -6,13 +6,17 @@ define('REQUEST_RECEIPT_TTL', 3600);
 define('REQUEST_RECEIPT_LIMIT', 2048);
 
 function requestIdentity($fields, $required = false) {
+    try { return checkedRequestIdentity($fields, $required); }
+    catch (RuntimeException $e) { http_response_code($e->getCode()); respond(false, null, $e->getMessage()); }
+}
+
+function checkedRequestIdentity($fields, $required = false) {
     if (!array_key_exists('request_id', $fields) && !$required) return null;
     $id = $fields['request_id'] ?? null;
     $client = $fields['client_id'] ?? null;
     if (!is_string($id) || !preg_match('/^[A-Za-z0-9_-]{16,128}$/D', $id) ||
         !is_string($client) || $client === '' || sanitizeClientId($client) !== $client) {
-        http_response_code(400);
-        respond(false, null, '缺少或无效的request_id/client_id');
+        throw new RuntimeException('缺少或无效的request_id/client_id', 400);
     }
     return ['request_id' => $id, 'client_id' => $client];
 }
@@ -87,4 +91,17 @@ function recordRequestReceipt(&$data, $identity, $operation, $result, $fingerpri
     $result['request_state'] = 'committed';
     $result['receipt_expires_at'] = $expires;
     return $result;
+}
+
+// Caller already validated the mode and instance under the same room lock.
+function appendRoomMessage($data, $message, $identity, $fingerprint) {
+    $receipt = lookupRequestReceipt($data, $identity, 'message', $fingerprint);
+    if ($receipt !== null) return [$data, replayRequestReceipt($data, 'message', $receipt)];
+    admitRequestReceipt($data, $identity);
+    $id = nextItemId($data);
+    $data['messages'][] = ['id' => $id, 'type' => 'message', 'content' => $message,
+        'timestamp' => time(), 'ip' => $_SERVER['REMOTE_ADDR'] ?? 'unknown'];
+    $data['last_access'] = time();
+    $response = recordRequestReceipt($data, $identity, 'message', ['id' => $id], $fingerprint);
+    return [$data, $response];
 }

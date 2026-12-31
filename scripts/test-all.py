@@ -13,8 +13,11 @@ REQUIRED = ('tests/backend-regression.py', 'tests/test_sequence.py', 'tests/test
             'tests/test_api_idempotency.py', 'tests/test_cleanup.py',
             'tests/browser-core.cjs', 'tests/frontend-reliability.cjs',
             'tests/test_e2ee_api.py', 'tests/stream-crypto.cjs', 'tests/key-lifecycle.cjs',
-            'tests/e2ee-client.cjs', 'tests/lite-compat.cjs', 'scripts/check-stream-vendor.cjs')
-PHP_BROWSER = ('browser-core.cjs', 'lite-compat.cjs', 'e2ee-client.cjs')
+            'tests/e2ee-client.cjs', 'tests/lite-compat.cjs', 'scripts/check-stream-vendor.cjs',
+            'tests/pairing.cjs', 'tests/old-browser.cjs', 'tests/spoken-ui.cjs',
+            'tests/test_compat_api.py', 'tests/test_pair_api.py', 'tests/cross-edition.cjs')
+PHP_BROWSER = ('browser-core.cjs', 'lite-compat.cjs', 'e2ee-client.cjs',
+               'pairing.cjs', 'old-browser.cjs', 'spoken-ui.cjs', 'cross-edition.cjs')
 
 
 def run(command, env=None):

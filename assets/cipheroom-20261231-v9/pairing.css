@@ -1,0 +1,18 @@
+#pairPanel[hidden] { display: none; }
+#pairPanel {
+    display: flex; flex: none; align-items: center; flex-wrap: wrap;
+    gap: 4px 8px; padding: 8px 14px; font-size: 13px; line-height: 1.5;
+    color: var(--ink); background: var(--accent-soft); border-bottom: 1px solid var(--line);
+    max-height: 32vh; overflow-y: auto; overscroll-behavior: contain;
+}
+#pairPanel > span { flex: 1 1 220px; overflow-wrap: anywhere; }
+#pairPanel button { min-height: 44px; padding-inline: 12px; }
+#pairCheck {
+    display: inline-block; margin-inline-start: 6px; white-space: nowrap;
+    font-size: 18px; letter-spacing: .06em; font-variant-numeric: tabular-nums;
+}
+@media (max-width: 480px) {
+    #pairPanel { padding: 6px 10px; }
+    #pairPanel > span { flex-basis: 100%; }
+    #pairPanel button { flex: 1; }
+}

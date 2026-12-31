@@ -77,7 +77,23 @@ session, remember, explicit forget, invitation and legacy compatibility behavior
 The stream suite checks IndexedDB persistence over a reload, byte-exact downloads,
 cancellation and cleanup. The quota case injects a storage error, not a full disk.
 The integrated client journey checks actual PHP responses and browser transfers;
-Lite separately checks refusal of encrypted rooms and legacy message delivery.
+Lite separately checks refusal of encrypted rooms and exchanges messages in both
+new compatibility rooms and pre-mode rooms explicitly set to plaintext.
+The upgrade case replays a v1.4 pending create after a lost response and verifies
+that the original room instance is unlocked, not replaced with a new number.
+`test_compat_api.py` ages the manual reader's last contact in a disposable room,
+triggers a peer heartbeat, and submits the original HTML refresh form. It checks
+visibility after joining, file bytes, online presence, removal and expiry. It
+also checks reuse of expired delivery numbers before the next cleanup sweep.
+`pairing.cjs` starts independent browser profiles and copies only the grouped digits
+visible at 320px. It checks denial, retry, approval, a separate locked address,
+cross-device encrypted messages and a reload. `test_pair_api.py` exercises mailbox
+expiry, room binding, cancellation, replay and clear. `spoken-ui.cjs`,
+`old-browser.cjs` and `test_compat_api.py` cover the modern and reduced interfaces,
+room modes and temporary delivery. `cross-edition.cjs` starts all clients from the
+same site root, then transfers files and messages between the full and reduced
+clients and downloads a single delivery after the sender closes. Disabling scripts or browser APIs in Chromium
+is a capability test, not evidence of HTTPS or book support on physical e-readers.
 These tests are not a cryptographic audit or a throughput benchmark.
 
 The clear-watermark mutation control changes **only a disposable copy** to reset

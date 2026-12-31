@@ -67,9 +67,9 @@ if ($action === 'init') {
     $metadata = uploadMetadata(['name' => $_POST['file_name'], 'type' => $_POST['file_type'], 'size' => (int)$_POST['size']], $_POST);
     if (isset($metadata['error'])) transferError($metadata['error']);
     $known = withRoomLock($room, function ($data) use ($clientId, $metadata) {
-        validateUploadContract($data, $metadata);
+        validateUploadContract($data, $metadata, $clientId);
         return [$data, ['known' => isKnownClient($data, $clientId), 'room_instance' => $data['room_instance'] ?? null]];
-    });
+    }, 'missingRoom');
     if (!$known['success']) transferError($known['error'], $known['status'] ?? 500);
     if (!$known['data']['known']) transferError('未登记的客户端不能上传文件', 403);
     $metadata['_room_instance'] = $known['data']['room_instance'];
@@ -97,9 +97,9 @@ if (!is_array($state) || $state['room'] !== $room || $state['client_id'] !== $cl
 if (!empty($state['cancelled'])) transferError('上传任务已取消', 410);
 // Recheck existing membership without adding any new permission mechanism.
 $check = withRoomLock($room, function ($data) use ($clientId, $id, $state) {
-    if (($state['room_instance'] ?? null) !== ($data['room_instance'] ?? null)) throw new RuntimeException('ROOM_INSTANCE_MISMATCH', 409);
+    validateRoomInstance($data, ['room_instance' => $state['room_instance'] ?? null]);
     return [$data, ['known' => isKnownClient($data, $clientId), 'receipt' => findUploadReceipt($data, $id)]];
-});
+}, 'missingRoom');
 if (!$check['success']) transferError($check['error'], $check['status'] ?? 500);
 if (!$check['data']['known']) transferError('未登记的客户端不能上传文件', 403);
 if (empty($state['complete']) && $check['data']['receipt'] !== null) {

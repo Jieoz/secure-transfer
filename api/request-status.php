@@ -54,6 +54,7 @@ if (!is_array($data) || !isset($data['messages'], $data['files']) || !is_array($
     http_response_code(500);
     respond(false, null, '无法读取房间数据');
 }
+checkRoomRead($data);
 try { $receipt = lookupRequestReceipt($data, $identity, $operation); }
 catch (Exception $e) { http_response_code(500); respond(false, null, '请求回执无法读取'); }
 if ($receipt === null) respond(true, ['state' => 'missing', 'result' => null]);
